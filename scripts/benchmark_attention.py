@@ -14,7 +14,11 @@ import jax.numpy as jnp
 import tokamax
 from flax import nnx
 
-from jimm.attention import dot_product_attention, set_attention_autotuning
+from jimm.attention import (
+    dot_product_attention,
+    gpu_compute_capability,
+    set_attention_autotuning,
+)
 
 
 def main():
@@ -23,7 +27,9 @@ def main():
     parser.add_argument("--seq-len", type=int, default=2304)
     parser.add_argument("--heads", type=int, default=12)
     parser.add_argument("--head-dim", type=int, default=64)
-    parser.add_argument("--dtype", choices=("float16", "bfloat16", "float32"), default="bfloat16")
+    parser.add_argument(
+        "--dtype", choices=("auto", "float16", "bfloat16", "float32"), default="auto"
+    )
     parser.add_argument("--bias", action="store_true")
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--output", type=Path)
@@ -34,7 +40,13 @@ def main():
     set_attention_autotuning(args.autotune)
     if min(args.batch_size, args.seq_len, args.heads, args.head_dim, args.iterations) <= 0:
         parser.error("shape dimensions and iterations must be positive")
-    dtype = getattr(jnp, args.dtype)
+    cc = gpu_compute_capability()
+    dtype_name = (
+        ("float16" if cc is not None and cc < (8, 0) else "bfloat16")
+        if args.dtype == "auto"
+        else args.dtype
+    )
+    dtype = getattr(jnp, dtype_name)
     shape = (args.batch_size, args.seq_len, args.heads, args.head_dim)
     keys = jax.random.split(jax.random.key(0), 4)
     inputs = tuple(jax.random.normal(key, shape, dtype) for key in keys[:3])
@@ -43,11 +55,12 @@ def main():
         inputs += (jax.random.normal(keys[3], bias_shape) * 0.1,)
     report = {
         "device": jax.devices()[0].device_kind,
+        "compute_capability": None if cc is None else f"{cc[0]}.{cc[1]}",
         "jax": jax.__version__,
         "flax": flax.__version__,
         "tokamax": tokamax.__version__,
         "shape": shape,
-        "dtype": args.dtype,
+        "dtype": dtype_name,
         "bias": args.bias,
         "autotune": args.autotune,
         "results": [],

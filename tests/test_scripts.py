@@ -124,7 +124,10 @@ def test_inference_script(dataset, tmp_path):
         "--img-size",
         64,
         "-b",
-        2,
+        1,
+        "--amp",
+        "--amp-dtype",
+        "float16",
         "--topk",
         2,
         "--results-dir",
@@ -154,13 +157,18 @@ def test_benchmark_script():
         "-b",
         2,
         "--bench",
-        "infer",
+        "both",
+        "--amp",
+        "--amp-dtype",
+        "float16",
         "--num-warm-iter",
         0,
         "--num-bench-iter",
         1,
     ).stdout
     assert "infer_samples_per_sec" in output
+    assert "train_samples_per_sec" in output
+    assert '"amp_dtype": "float16"' in output
 
 
 def test_checkpoint_scripts(tmp_path):

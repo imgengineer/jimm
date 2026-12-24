@@ -317,3 +317,67 @@ def test_cli_omits_unrequested_model_options(tmp_path, monkeypatch):
         ]
     )
     assert received == ["plain"]
+
+
+def test_cli_amp_dtype_and_grad_accum_end_to_end(tmp_path, monkeypatch, capsys):
+    args = parse_args(["dataset"])
+    assert args.amp_dtype == "auto" and args.grad_accum_steps == 1
+
+    args = parse_args(["dataset", "--amp-dtype", "float16", "--grad-accum-steps", "4"])
+    assert args.amp_dtype == "float16" and args.grad_accum_steps == 4
+
+    for bad in (["--amp-dtype", "fp8"], ["--grad-accum-steps", "0"], ["--grad-accum-steps", "-2"]):
+        with pytest.raises(SystemExit, match="2"):
+            parse_args(["dataset", *bad])
+
+    class TinyModel(nnx.Module):
+        def __init__(self, num_classes, rngs):
+            self.conv = nnx.Conv(3, 4, (3, 3), rngs=rngs)
+            self.fc = nnx.Linear(4, num_classes, rngs=rngs)
+
+        def __call__(self, x):
+            return self.fc(nnx.relu(self.conv(x)).mean(axis=(1, 2)))
+
+    monkeypatch.setattr(
+        train_module,
+        "create_model",
+        lambda name, pretrained=False, num_classes=1000, rngs=None: TinyModel(num_classes, rngs),
+    )
+    for split in ("train", "val"):
+        for category in ("cat", "dog"):
+            directory = tmp_path / "data" / split / category
+            directory.mkdir(parents=True)
+            for index in range(4):
+                assert cv2.imwrite(
+                    str(directory / f"{index}.png"),
+                    np.full((16, 16, 3), 20 + 40 * index, dtype=np.uint8),
+                )
+
+    main(
+        [
+            str(tmp_path / "data"),
+            "--model",
+            "tiny_fp16",
+            "--num-classes",
+            "2",
+            "--img-size",
+            "16",
+            "-b",
+            "2",
+            "--grad-accum-steps",
+            "2",
+            "--amp",
+            "--amp-dtype",
+            "float16",
+            "-j",
+            "0",
+            "--epochs",
+            "1",
+            "--output",
+            str(tmp_path / "out"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert "float16 + dynamic loss scaling" in out
+    assert "2 x 2 accum" in out
+    assert "val loss" in out

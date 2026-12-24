@@ -99,7 +99,8 @@ class FactorAttnConvRelPosEnc(nnx.Module):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads)
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-        k = jax.nn.softmax(k, axis=1)
+        acc = jnp.promote_types(k.dtype, jnp.float32)
+        k = jax.nn.softmax(k.astype(acc), axis=1).astype(v.dtype)
         factor = jnp.einsum("bnhc,bnhd->bhcd", k, v)
         factor = jnp.einsum("bnhc,bhcd->bnhd", q, factor)
         x = self.scale * factor + crpe(q, v, size)

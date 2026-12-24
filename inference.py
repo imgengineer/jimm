@@ -14,9 +14,10 @@ import json
 import os
 
 import jax
-import jax.numpy as jnp
+import numpy as np
 from flax import nnx
 
+from jimm.preprocess import preprocess_images
 from jimm.scripts_common import (
     add_data_args,
     add_model_args,
@@ -26,8 +27,10 @@ from jimm.scripts_common import (
     check_device,
     configure_compilation_cache,
     create_eval_model,
+    eval_preprocess,
     prefetch_batches,
     print_result,
+    resolve_amp_dtype,
     resolve_data_config,
     resolve_data_root,
     setup_logging,
@@ -36,8 +39,11 @@ from jimm.scripts_common import (
 from jimm.train import _forward_with_precision
 
 
-@nnx.jit(static_argnames=("amp", "topk", "output_type"), graph=True, graph_updates=True)
-def _predict(model, images, amp=False, topk=1, output_type="prob"):
+@nnx.jit(
+    static_argnames=("amp", "topk", "output_type", "preprocess"), graph=True, graph_updates=True
+)
+def _predict(model, images, amp=False, topk=1, output_type="prob", preprocess=None):
+    images = preprocess_images(images, preprocess, None, training=False)
     logits = _forward_with_precision(model, images, amp)
     scores = jax.nn.softmax(logits, axis=-1) if output_type == "prob" else logits
     return jax.lax.top_k(scores, topk)
@@ -83,33 +89,46 @@ def main(argv=None):
     if args.topk <= 0:
         raise SystemExit("--topk must be positive")
 
+    amp = resolve_amp_dtype(args.amp, args.amp_dtype)
     root = resolve_data_root(args)
     data_config = resolve_data_config(args)
     model = create_eval_model(args, data_config)
+    preprocess = eval_preprocess(data_config)
     topk = min(args.topk, data_config["num_classes"])
 
-    loader = build_eval_loader(args, data_config, root)
+    loader = build_eval_loader(args, data_config, root, normalize=False)
     dataset = loader.dataset
     if dataset is None:
         raise RuntimeError("loader did not expose its image folder metadata")
     class_names = {index: name for name, index in dataset.class_to_idx.items()}
-    batch_scores, batch_indices = [], []
+    host_scores, host_indices = [], []
+    pending = None
     try:
         predict = nnx.cached_partial(_predict, model, graph=True, graph_updates=True)
         for batch_index, (images, _) in enumerate(prefetch_batches(loader, args.prefetch)):
-            scores, indices = predict(images, amp=args.amp, topk=topk, output_type=args.output_type)
-            batch_scores.append(scores)
-            batch_indices.append(indices)
+            next_pending = predict(
+                images, amp=amp, topk=topk, output_type=args.output_type, preprocess=preprocess
+            )
+            # Transfer the previous batch while the current batch executes asynchronously,
+            # keeping device memory O(1) instead of holding all dataset outputs in VRAM.
+            if pending is not None:
+                batch_scores, batch_indices = jax.device_get(pending)
+                host_scores.append(np.asarray(batch_scores))
+                host_indices.append(np.asarray(batch_indices))
+            pending = next_pending
             if args.log_freq > 0 and (batch_index + 1) % args.log_freq == 0:
                 logger.info("Predict: [%d/%d]", batch_index + 1, len(loader))
+        if pending is not None:
+            batch_scores, batch_indices = jax.device_get(pending)
+            host_scores.append(np.asarray(batch_scores))
+            host_indices.append(np.asarray(batch_indices))
     finally:
         loader.close()
 
-    if not batch_indices:
+    if not host_indices:
         raise RuntimeError("inference loader produced no batches")
-    scores, indices = jax.device_get(
-        (jnp.concatenate(batch_scores), jnp.concatenate(batch_indices))
-    )
+    scores = np.concatenate(host_scores, axis=0)
+    indices = np.concatenate(host_indices, axis=0)
     if indices.shape[0] != len(dataset.samples):
         raise RuntimeError(
             f"loader produced {indices.shape[0]} predictions for {len(dataset.samples)} samples"

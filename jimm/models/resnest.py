@@ -31,7 +31,8 @@ class SplitAttn(nnx.Module):
         if self.radix > 1:
             # fc2 channels are (group, radix, c); the softmax runs over radix per group.
             attn = attn.reshape(B, self.groups, self.radix, -1).transpose(0, 2, 1, 3)
-            attn = nnx.softmax(attn, axis=1).reshape(B, self.radix, -1)
+            acc = jnp.promote_types(attn.dtype, jnp.float32)
+            attn = nnx.softmax(attn.astype(acc), axis=1).reshape(B, self.radix, -1)
         else:
             attn = nnx.sigmoid(attn).reshape(B, 1, -1)
         return (x * attn[:, None, None].astype(x.dtype)).sum(axis=3)

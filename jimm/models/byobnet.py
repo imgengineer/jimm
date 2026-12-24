@@ -65,12 +65,16 @@ class EvoNorm2dS0a(nnx.Module):
 
     def __call__(self, x):
         B, H, W, C = x.shape
-        g = x.astype(jnp.promote_types(x.dtype, jnp.float32)).reshape(B, H, W, self.groups, -1)
+        acc = jnp.promote_types(x.dtype, jnp.float32)
+        xf = x.astype(acc)
+        g = xf.reshape(B, H, W, self.groups, -1)
         std = jnp.sqrt(g.var(axis=(1, 2, 4), keepdims=True) + self.eps)
-        std = jnp.broadcast_to(std, g.shape).reshape(B, H, W, C).astype(x.dtype)
+        std = jnp.broadcast_to(std, g.shape).reshape(B, H, W, C)
         if self.v is not None:
-            x = x * jax.nn.sigmoid(x * self.v[...])
-        return (x / std) * self.scale[...] + self.bias[...]
+            xf = xf * jax.nn.sigmoid(xf * self.v[...].astype(acc))
+        return ((xf / std) * self.scale[...].astype(acc) + self.bias[...].astype(acc)).astype(
+            x.dtype
+        )
 
 
 class NormAct(nnx.Module):
@@ -142,7 +146,10 @@ class GlobalContext(nnx.Module):
 
     def __call__(self, x):
         B, H, W, C = x.shape
-        attn = jax.nn.softmax(self.conv_attn(x).reshape(B, H * W), axis=-1)
+        acc = jnp.promote_types(x.dtype, jnp.float32)
+        attn = jax.nn.softmax(self.conv_attn(x).reshape(B, H * W).astype(acc), axis=-1).astype(
+            x.dtype
+        )
         context = jnp.einsum("bnc,bn->bc", x.reshape(B, H * W, C), attn)[:, None, None, :]
         return x + self.mlp_add(context)
 
@@ -367,7 +374,8 @@ class LambdaLayer(nnx.Module):
         q = self.norm_q(qkv[..., : h * dqk]).reshape(B, M, h, dqk)
         k = qkv[..., h * dqk : h * dqk + dqk].reshape(B, M, dqk)
         v = self.norm_v(qkv[..., h * dqk + dqk :]).reshape(B, M, dv)
-        k = jax.nn.softmax(k, axis=1)
+        acc = jnp.promote_types(k.dtype, jnp.float32)
+        k = jax.nn.softmax(k.astype(acc), axis=1).astype(v.dtype)
         content = jnp.einsum("bmhk,bkv->bmhv", q, jnp.einsum("bmk,bmv->bkv", k, v))
         if self.pos_emb is None:
             vv = jnp.transpose(v.reshape(B, H, W, dv), (0, 3, 1, 2)).reshape(B * dv, H, W, 1)
@@ -375,7 +383,7 @@ class LambdaLayer(nnx.Module):
             position = jnp.einsum("bmhk,bcmk->bmhc", q, lam)
         else:
             idx = self.rel_idx[...]
-            pe = self.pos_emb[...][idx[0], idx[1]]  # (M, M, dqk)
+            pe = self.pos_emb[...][idx[0], idx[1]].astype(v.dtype)  # (M, M, dqk)
             lam = jnp.einsum("mnk,bnv->bmkv", pe, v)
             position = jnp.einsum("bmhk,bmkv->bmhv", q, lam)
         out = (content + position).reshape(B, H, W, h * dv)

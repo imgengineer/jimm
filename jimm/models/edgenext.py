@@ -38,8 +38,11 @@ def _dw_conv(in_chs, out_chs, kernel, stride=1, use_bias=True, *, rngs):
 
 
 def _l2_normalize(x, axis):
-    # torch.nn.functional.normalize: x / max(||x||, 1e-12)
-    return x / jnp.maximum(jnp.linalg.norm(x, axis=axis, keepdims=True), 1e-12)
+    # torch.nn.functional.normalize: x / max(||x||, 1e-12); accumulate in FP32 so 1e-12 does not
+    # underflow to zero in float16.
+    acc = jnp.promote_types(x.dtype, jnp.float32)
+    xf = x.astype(acc)
+    return (xf / jnp.maximum(jnp.linalg.norm(xf, axis=axis, keepdims=True), 1e-12)).astype(x.dtype)
 
 
 class PositionalEncodingFourier(nnx.Module):
@@ -111,8 +114,9 @@ class CrossCovarianceAttn(nnx.Module):
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
         # Attention between channels: queries and keys are normalized over the tokens.
         q, k = _l2_normalize(q, axis=1), _l2_normalize(k, axis=1)
-        attn = jnp.einsum("bnhd,bnhe->bhde", q, k) * self.temperature[...]
-        attn = jax.nn.softmax(attn, axis=-1)
+        acc = jnp.promote_types(q.dtype, jnp.float32)
+        attn = jnp.einsum("bnhd,bnhe->bhde", q, k, preferred_element_type=acc)
+        attn = jax.nn.softmax(attn * self.temperature[...].astype(acc), axis=-1).astype(v.dtype)
         x = jnp.einsum("bhde,bnhe->bnhd", attn, v)
         return self.proj(x.reshape(B, N, C))
 

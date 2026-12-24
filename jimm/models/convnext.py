@@ -24,7 +24,10 @@ class SimpleNorm(nnx.Module):
         self.eps = epsilon
 
     def __call__(self, x):
-        return x * jax.lax.rsqrt(jnp.var(x, axis=-1, keepdims=True, ddof=1) + self.eps) * self.scale
+        acc = jnp.promote_types(x.dtype, jnp.float32)
+        xf = x.astype(acc)
+        y = xf * jax.lax.rsqrt(jnp.var(xf, axis=-1, keepdims=True, ddof=1) + self.eps)
+        return (y * self.scale[...].astype(acc)).astype(x.dtype)
 
 
 def _norm(kind, dim, eps, *, rngs):
@@ -51,9 +54,12 @@ class GRN(nnx.Module):
         self.eps = eps
 
     def __call__(self, x):
-        gx = jnp.sqrt(jnp.sum(jnp.square(x), axis=(1, 2), keepdims=True))
+        acc = jnp.promote_types(x.dtype, jnp.float32)
+        xf = x.astype(acc)
+        gx = jnp.sqrt(jnp.sum(jnp.square(xf), axis=(1, 2), keepdims=True))
         nx = gx / (jnp.mean(gx, axis=-1, keepdims=True) + self.eps)
-        return x + (self.bias[...] + self.scale[...] * (x * nx))
+        y = xf + (self.bias[...].astype(acc) + self.scale[...].astype(acc) * (xf * nx))
+        return y.astype(x.dtype)
 
 
 class Mlp(nnx.Module):

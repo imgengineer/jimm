@@ -84,14 +84,17 @@ class ChannelAttention(nnx.Module):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads)
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
+        acc = jnp.promote_types(q.dtype, jnp.float32)
         if self.v2:
             # Channel-by-channel query/key products, scaled by the token count; outputs mix values.
-            attn = jnp.einsum("bnhi,bnhj->bhij", q * N**-0.5, k)
-            out = jnp.einsum("bhij,bnhj->bnhi", jax.nn.softmax(attn, axis=-1), v)
+            attn = jnp.einsum("bnhi,bnhj->bhij", q * N**-0.5, k, preferred_element_type=acc)
+            out = jnp.einsum("bhij,bnhj->bnhi", jax.nn.softmax(attn, axis=-1).astype(v.dtype), v)
         else:
             # timm's original channel attention: key/value products, outputs mix queries.
-            attn = jnp.einsum("bnhi,bnhj->bhij", k * (C // self.num_heads) ** -0.5, v)
-            out = jnp.einsum("bhij,bnhj->bnhi", jax.nn.softmax(attn, axis=-1), q)
+            attn = jnp.einsum(
+                "bnhi,bnhj->bhij", k * (C // self.num_heads) ** -0.5, v, preferred_element_type=acc
+            )
+            out = jnp.einsum("bhij,bnhj->bnhi", jax.nn.softmax(attn, axis=-1).astype(q.dtype), q)
         return self.proj(out.reshape(B, N, C))
 
 

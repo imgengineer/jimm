@@ -184,11 +184,7 @@ class EvaAttention(nnx.Module):
             p = self.num_prefix
             q = jnp.concatenate([q[:, :p], _apply_rope(q[:, p:], rope, self.rotate_half)], axis=1)
             k = jnp.concatenate([k[:, :p], _apply_rope(k[:, p:], rope, self.rotate_half)], axis=1)
-        groups = h // self.num_kv_heads
-        if groups > 1:
-            # Grouped-query attention: share each K/V head across its query-head group.
-            k = jnp.repeat(k, groups, axis=2)
-            v = jnp.repeat(v, groups, axis=2)
+        # Grouped-query attention is handled natively by dot_product_attention without repeating KV.
         x = dot_product_attention(q, k, v).reshape(B, N, C)
         if self.norm is not None:
             x = self.norm(x)

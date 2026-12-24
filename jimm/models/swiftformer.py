@@ -33,7 +33,9 @@ def _conv(in_chs, out_chs, kernel=1, stride=1, groups=1, *, rngs):
 
 
 def _l2_normalize(x, axis):
-    return x / jnp.maximum(jnp.linalg.norm(x, axis=axis, keepdims=True), 1e-12)
+    acc = jnp.promote_types(x.dtype, jnp.float32)
+    xf = x.astype(acc)
+    return (xf / jnp.maximum(jnp.linalg.norm(xf, axis=axis, keepdims=True), 1e-12)).astype(x.dtype)
 
 
 class ConvEncoder(nnx.Module):
@@ -84,7 +86,15 @@ class EfficientAdditiveAttention(nnx.Module):
         query = _l2_normalize(self.to_query(x), axis=-1)
         key = _l2_normalize(self.to_key(x), axis=-1)
         # One global query: tokens weighted by a learned vector, normalized over the tokens.
-        attn = _l2_normalize(query @ self.w_g[...] * self.scale, axis=1)
+        attn = _l2_normalize(
+            jnp.matmul(
+                query,
+                self.w_g[...].astype(query.dtype),
+                preferred_element_type=jnp.promote_types(query.dtype, jnp.float32),
+            )
+            * self.scale,
+            axis=1,
+        ).astype(query.dtype)
         global_query = jnp.sum(attn * query, axis=1, keepdims=True)
         out = self.final(self.proj(global_query * key) + query)
         return out.reshape(B, H, W, C)

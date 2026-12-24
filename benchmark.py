@@ -9,6 +9,7 @@ Example:
 """
 
 import argparse
+import gc
 import os
 import time
 
@@ -27,11 +28,12 @@ from jimm.scripts_common import (
     create_eval_model,
     model_param_count,
     print_result,
+    resolve_amp_dtype,
     resolve_data_config,
     setup_logging,
     write_results_file,
 )
-from jimm.train import _forward_with_precision, make_cached_train_step
+from jimm.train import DynamicLossScale, _forward_with_precision, make_cached_train_step
 
 
 @nnx.jit(static_argnames=("amp",), graph=True, graph_updates=True)
@@ -82,25 +84,26 @@ def _block(result):
         jax.block_until_ready(result)
 
 
-def _bench_infer(model, images, args):
+def _bench_infer(model, images, args, amp_dtype):
     model.eval()
     infer = nnx.cached_partial(_infer, model, graph=True, graph_updates=True)
     result = None
     for _ in range(args.num_warm_iter):
-        result = infer(images, amp=args.amp)
+        result = infer(images, amp=amp_dtype)
     _block(result)
     start = time.perf_counter()
     for _ in range(args.num_bench_iter):
-        result = infer(images, amp=args.amp)
+        result = infer(images, amp=amp_dtype)
     _block(result)
     elapsed = time.perf_counter() - start
     return _samples_per_sec(args.num_bench_iter, images.shape[0], elapsed)
 
 
-def _bench_train(model, images, labels, args):
+def _bench_train(model, images, labels, args, amp_dtype):
     model.train()
     optimizer = make_optimizer(model, 1e-3, 0.01, 1, 1)
-    step = make_cached_train_step(model, optimizer, amp=args.amp)
+    loss_scale = DynamicLossScale() if amp_dtype == jnp.float16 else None
+    step = make_cached_train_step(model, optimizer, amp=amp_dtype, loss_scale=loss_scale)
     result = None
     for _ in range(args.num_warm_iter):
         result = step(images, labels, 0.0)
@@ -113,7 +116,7 @@ def _bench_train(model, images, labels, args):
     return _samples_per_sec(args.num_bench_iter, images.shape[0], elapsed)
 
 
-def _bench_one(name, args):
+def _bench_one(name, args, amp_dtype):
     args.model = name
     data_config = resolve_data_config(args)
     size = data_config["img_size"]
@@ -130,11 +133,14 @@ def _bench_one(name, args):
         "img_size": size,
         "batch_size": args.batch_size,
         "amp": args.amp,
+        "amp_dtype": None if amp_dtype is None else jnp.dtype(amp_dtype).name,
     }
     if args.bench in ("infer", "both"):
-        result["infer_samples_per_sec"] = _bench_infer(model, images, args)
+        result["infer_samples_per_sec"] = _bench_infer(model, images, args, amp_dtype)
+        if args.bench == "both":
+            gc.collect()
     if args.bench in ("train", "both"):
-        result["train_samples_per_sec"] = _bench_train(model, images, labels, args)
+        result["train_samples_per_sec"] = _bench_train(model, images, labels, args, amp_dtype)
     return result
 
 
@@ -152,19 +158,27 @@ def main(argv=None):
     if args.checkpoint and args.model_list:
         raise SystemExit("--checkpoint can only be used with a single --model")
 
+    amp_dtype = resolve_amp_dtype(args.amp, args.amp_dtype)
+    models = _resolve_models(args)
     results = []
-    for name in _resolve_models(args):
+    for index, name in enumerate(models):
         try:
-            result = _bench_one(name, args)
+            result = _bench_one(name, args, amp_dtype)
         except Exception as error:  # continue a sweep when one model does not fit
             logger.error("%s: %s", name, error)
             results.append({"model": name, "error": str(error)})
-            continue
-        metrics = " ".join(
-            f"{key} {value:.1f}" for key, value in result.items() if key.endswith("samples_per_sec")
-        )
-        logger.info("%s: params %d | %s", name, result["param_count"], metrics)
-        results.append(result)
+        else:
+            metrics = " ".join(
+                f"{key} {value:.1f}"
+                for key, value in result.items()
+                if key.endswith("samples_per_sec")
+            )
+            logger.info("%s: params %d | %s", name, result["param_count"], metrics)
+            results.append(result)
+        finally:
+            if len(models) > 1 and index + 1 < len(models):
+                gc.collect()
+                jax.clear_caches()
 
     successful = [result for result in results if "error" not in result]
     if args.results_file and successful:

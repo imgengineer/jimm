@@ -20,7 +20,7 @@ class Affine(nnx.Module):
         self.beta = nnx.Param(jnp.zeros((1, 1, dim)))
 
     def __call__(self, x):
-        return self.beta[...] + self.alpha[...] * x
+        return self.beta[...].astype(x.dtype) + self.alpha[...].astype(x.dtype) * x
 
 
 class Mlp(nnx.Module):

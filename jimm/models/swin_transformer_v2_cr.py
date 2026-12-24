@@ -61,8 +61,10 @@ class WindowMultiHeadAttention(nnx.Module):
         H, D = self.num_heads, C // self.num_heads
         qkv = self.qkv(x).reshape(B, N, 3, H, D)
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-        q = q / jnp.maximum(jnp.linalg.norm(q, axis=-1, keepdims=True), 1e-12)
-        k = k / jnp.maximum(jnp.linalg.norm(k, axis=-1, keepdims=True), 1e-12)
+        acc = jnp.promote_types(q.dtype, jnp.float32)
+        qf, kf = q.astype(acc), k.astype(acc)
+        q = (qf / jnp.maximum(jnp.linalg.norm(qf, axis=-1, keepdims=True), 1e-12)).astype(q.dtype)
+        k = (kf / jnp.maximum(jnp.linalg.norm(kf, axis=-1, keepdims=True), 1e-12)).astype(k.dtype)
         scale = jnp.exp(jnp.minimum(self.logit_scale[...], math.log(100.0))).reshape(1, 1, H, 1)
         # dot_product_attention divides logits by sqrt(head_dim); fold that into q.
         q = q * (scale * math.sqrt(D)).astype(q.dtype)

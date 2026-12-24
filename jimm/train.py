@@ -47,7 +47,7 @@ import optax  # pyright: ignore[reportMissingImports]
 import yaml
 from flax import nnx  # pyright: ignore[reportMissingImports]
 
-from .attention import set_attention_autotuning
+from .attention import gpu_compute_capability, set_attention_autotuning
 from .checkpoint import CheckpointManager
 from .compilation import configure_compilation_cache
 from .data import MixupCutmix, create_loader
@@ -62,7 +62,9 @@ from .registry import create_model
 from .train_cli import parse_args
 
 __all__ = [
+    "DynamicLossScale",
     "ImagePreprocess",
+    "LossScaleState",
     "StepMetrics",
     "create_optimizer",
     "cross_entropy",
@@ -74,6 +76,7 @@ __all__ = [
     "make_cached_train_step",
     "make_optimizer",
     "prefetch_to_device",
+    "resolve_amp_dtype",
     "train_step",
     "train_step_with_metrics",
 ]
@@ -85,6 +88,65 @@ class StepMetrics(NamedTuple):
     loss: jax.Array
     accuracy: jax.Array
     grad_norm: jax.Array
+
+
+class LossScaleState(nnx.Variable):
+    """Mutable scalar state for dynamic float16 loss scaling."""
+
+
+class DynamicLossScale(nnx.Module):
+    """Dynamic loss scaling for float16 mixed-precision training.
+
+    Scales losses before differentiation, unscales gradients in float32, and
+    skips parameter, batch-stat, and optimizer updates whenever any gradient or
+    loss is non-finite. State lives on device as scalar arrays so training does
+    not incur per-step host synchronizations.
+    """
+
+    def __init__(
+        self,
+        init_scale: float = 2.0**15,
+        growth_factor: float = 2.0,
+        backoff_factor: float = 0.5,
+        growth_interval: int = 2000,
+        min_scale: float = 1.0,
+        max_scale: float = 2.0**24,
+    ):
+        if not np.isfinite(init_scale) or init_scale <= 0:
+            raise ValueError("init_scale must be finite and positive")
+        if not np.isfinite(growth_factor) or growth_factor <= 1.0:
+            raise ValueError("growth_factor must be finite and greater than 1")
+        if not np.isfinite(backoff_factor) or not 0.0 < backoff_factor < 1.0:
+            raise ValueError("backoff_factor must be between 0 and 1 (exclusive)")
+        if (
+            isinstance(growth_interval, bool)
+            or not isinstance(growth_interval, int)
+            or growth_interval <= 0
+        ):
+            raise ValueError("growth_interval must be a positive integer")
+        if not np.isfinite(min_scale) or min_scale <= 0:
+            raise ValueError("min_scale must be finite and positive")
+        if not np.isfinite(max_scale) or max_scale < min_scale:
+            raise ValueError("max_scale must be finite and >= min_scale")
+        clamped = min(max(float(init_scale), float(min_scale)), float(max_scale))
+        self.scale = LossScaleState(jnp.asarray(clamped, jnp.float32))
+        self.counter = LossScaleState(jnp.asarray(0, jnp.int32))
+        self.growth_factor = float(growth_factor)
+        self.backoff_factor = float(backoff_factor)
+        self.growth_interval = growth_interval
+        self.min_scale = float(min_scale)
+        self.max_scale = float(max_scale)
+
+    def update(self, grads_finite: jax.Array) -> None:
+        """Update loss scale and finite-step counter on device."""
+        next_counter = jnp.where(grads_finite, self.counter[...] + 1, jnp.int32(0))
+        grow = grads_finite & (next_counter >= self.growth_interval)
+        grown = jnp.minimum(self.scale[...] * self.growth_factor, self.max_scale)
+        backed_off = jnp.maximum(self.scale[...] * self.backoff_factor, self.min_scale)
+        self.scale[...] = jnp.where(
+            grads_finite, jnp.where(grow, grown, self.scale[...]), backed_off
+        )
+        self.counter[...] = jnp.where(grow, jnp.int32(0), next_counter)
 
 
 def init_distributed(coordinator_address=None, num_processes=None, process_id=None):
@@ -155,7 +217,15 @@ def _accuracy(logits, labels):
     return jnp.mean(jnp.argmax(logits, -1) == target)
 
 
-def _validate_batch(images, labels):
+def _validate_batch(images, labels, *, allow_accum=False):
+    if allow_accum and images.ndim == 5:
+        if images.shape[0] <= 0 or images.shape[-1] != 3:
+            raise ValueError("accumulated images must have (K, B, H, W, 3) shape with K > 0")
+        if labels.ndim not in (2, 3) or images.shape[:2] != labels.shape[:2]:
+            raise ValueError(
+                "accumulated labels must have (K, B) or (K, B, C) shape matching images"
+            )
+        return
     if images.ndim != 4 or images.shape[-1] != 3:
         raise ValueError("images must have NHWC shape with three channels")
     if labels.ndim not in (1, 2) or images.shape[0] != labels.shape[0]:
@@ -213,8 +283,66 @@ _AMP_LAYERS = (
 )
 
 
+def _auto_amp_dtype():
+    cc = gpu_compute_capability()
+    if cc is not None and cc < (8, 0):
+        return jnp.float16
+    return jnp.bfloat16
+
+
+def _parse_amp_dtype(value):
+    if value is None or value is False:
+        return None
+    if isinstance(value, str):
+        name = value.strip().lower()
+        if name in ("", "none", "false", "float32", "fp32"):
+            return None
+        if name == "auto":
+            return _auto_amp_dtype()
+        if name in ("bfloat16", "bf16"):
+            return jnp.bfloat16
+        if name in ("float16", "fp16"):
+            return jnp.float16
+        raise ValueError(f"unsupported AMP dtype: {value!r}")
+    try:
+        dtype = jnp.dtype(value)
+    except TypeError as exc:
+        raise ValueError(f"unsupported AMP dtype: {value!r}") from exc
+    if dtype == jnp.float32:
+        return None
+    if dtype == jnp.bfloat16:
+        return jnp.bfloat16
+    if dtype == jnp.float16:
+        return jnp.float16
+    raise ValueError(f"unsupported AMP dtype: {value!r}")
+
+
+def resolve_amp_dtype(amp=True, amp_dtype="auto"):
+    """Resolve AMP settings into ``jnp.bfloat16``, ``jnp.float16``, or ``None``.
+
+    When ``amp`` is ``True`` and ``amp_dtype`` is ``"auto"``, pre-Ampere GPUs
+    (compute capability < 8.0, e.g. Tesla T4 sm_75) select ``jnp.float16`` for
+    native FP16 Tensor Cores, while Ampere+ GPUs, TPUs, and CPUs select
+    ``jnp.bfloat16``.
+    """
+    if amp is False or amp is None:
+        return None
+    if amp is True:
+        return _parse_amp_dtype(amp_dtype)
+    return _parse_amp_dtype(amp)
+
+
+def _compute_dtype(amp):
+    if amp is False or amp is None:
+        return None
+    if amp is True:
+        return jnp.bfloat16
+    return _parse_amp_dtype(amp)
+
+
 def _forward_with_precision(model, images, amp):
-    if not amp:
+    dtype = _compute_dtype(amp)
+    if dtype is None:
         return model(images)
     # Override compute dtypes only. Master parameters and normalization statistics
     # stay in FP32; restoring static attributes also keeps cached NNX graphs valid.
@@ -225,11 +353,45 @@ def _forward_with_precision(model, images, amp):
     ]
     try:
         for layer, _ in layers:
-            layer.dtype = jnp.bfloat16
-        return model(images.astype(jnp.bfloat16)).astype(jnp.float32)
-    finally:
-        for layer, dtype in layers:
             layer.dtype = dtype
+        return model(images.astype(dtype)).astype(jnp.float32)
+    finally:
+        for layer, orig_dtype in layers:
+            layer.dtype = orig_dtype
+
+
+def _snapshot_state(node, *filters):
+    """Capture a detached pytree of current array references before in-place NNX mutations."""
+    return jax.tree.map(lambda x: x, nnx.state(node, *filters))
+
+
+def _apply_optimizer_step(model, optimizer, grads, loss, old_batch_stats, loss_scale):
+    if loss_scale is None:
+        optimizer.update(model, grads)
+        return grads
+    inv_scale = jnp.reciprocal(loss_scale.scale[...])
+    grads = jax.tree.map(lambda g: g.astype(jnp.float32) * inv_scale, grads)
+    grads_finite = jax.tree.reduce(
+        lambda a, b: a & b,
+        jax.tree.map(lambda g: jnp.all(jnp.isfinite(g)), grads),
+        jnp.isfinite(loss),
+    )
+    old_params = _snapshot_state(model, nnx.Param)
+    old_opt = _snapshot_state(optimizer)
+    safe_grads = jax.tree.map(lambda g: jnp.where(grads_finite, g, jnp.zeros_like(g)), grads)
+    optimizer.update(model, safe_grads)
+
+    def _select(new_state, old_state):
+        return jax.tree.map(
+            lambda new, old: jnp.where(grads_finite, new, old), new_state, old_state
+        )
+
+    nnx.update(model, _select(nnx.state(model, nnx.Param), old_params))
+    if old_batch_stats:
+        nnx.update(model, _select(nnx.state(model, nnx.BatchStat), old_batch_stats))
+    nnx.update(optimizer, _select(nnx.state(optimizer), old_opt))
+    loss_scale.update(grads_finite)
+    return grads
 
 
 def _train_step_impl(
@@ -242,8 +404,67 @@ def _train_step_impl(
     mixup=None,
     rng=None,
     preprocess=None,
+    loss_scale=None,
 ):
-    _validate_batch(images, labels)
+    _validate_batch(images, labels, allow_accum=True)
+    old_batch_stats = _snapshot_state(model, nnx.BatchStat) if loss_scale is not None else None
+
+    if images.ndim == 5:
+        num_micro = images.shape[0]
+        graphdef, params, other_state = nnx.split(model, nnx.Param, ...)
+        pure_other = nnx.to_pure_dict(other_state) if other_state else {}
+        scale = None if loss_scale is None else loss_scale.scale[...]
+        grad_acc = jax.tree.map(jnp.zeros_like, params)
+        init_carry = (
+            grad_acc,
+            pure_other,
+            jnp.zeros((), jnp.float32),
+            jnp.zeros((), jnp.float32),
+        )
+
+        def accum_body(carry, micro):
+            g_acc, state_dict, l_acc, a_acc = carry
+            micro_images, micro_labels, micro_idx = micro
+            micro_rng = None if rng is None else jax.random.fold_in(rng, micro_idx)
+            micro_images = preprocess_images(micro_images, preprocess, micro_rng, training=True)
+            if mixup is not None:
+                if micro_rng is None:
+                    raise ValueError("rng is required when mixup or cutmix is enabled")
+                micro_images, micro_labels = mixup_cutmix(
+                    micro_images, micro_labels, micro_rng, mixup
+                )
+
+            sub_model = nnx.merge(graphdef, params, other_state, copy=True)
+            if state_dict:
+                nnx.update(sub_model, state_dict)
+
+            def micro_loss_fn(m):
+                logits = _forward_with_precision(m, micro_images, amp)
+                micro_loss = cross_entropy(logits, micro_labels, smoothing)
+                scaled = micro_loss if scale is None else micro_loss * scale
+                return scaled, (micro_loss, logits)
+
+            (_, (micro_loss, micro_logits)), micro_grads = nnx.value_and_grad(
+                micro_loss_fn, has_aux=True
+            )(sub_model)
+            _, _, next_other = nnx.split(sub_model, nnx.Param, ...)
+            next_state_dict = nnx.to_pure_dict(next_other) if next_other else {}
+            g_acc = jax.tree.map(jnp.add, g_acc, micro_grads)
+            micro_acc = _accuracy(micro_logits, micro_labels)
+            return (g_acc, next_state_dict, l_acc + micro_loss, a_acc + micro_acc), None
+
+        (grad_acc, final_state_dict, loss_acc, acc_acc), _ = jax.lax.scan(
+            accum_body, init_carry, (images, labels, jnp.arange(num_micro))
+        )
+        if final_state_dict:
+            nnx.update(model, final_state_dict)
+        inv_micro = jnp.asarray(1.0 / num_micro, jnp.float32)
+        grads = jax.tree.map(lambda g: g * inv_micro, grad_acc)
+        loss = loss_acc * inv_micro
+        acc = acc_acc * inv_micro
+        grads = _apply_optimizer_step(model, optimizer, grads, loss, old_batch_stats, loss_scale)
+        return loss, None, grads, acc
+
     images = preprocess_images(images, preprocess, rng, training=True)
     if mixup is not None:
         if rng is None:
@@ -252,10 +473,12 @@ def _train_step_impl(
 
     def loss_fn(model):
         logits = _forward_with_precision(model, images, amp)
-        return cross_entropy(logits, labels, smoothing), logits
+        loss = cross_entropy(logits, labels, smoothing)
+        scaled_loss = loss if loss_scale is None else loss * loss_scale.scale[...]
+        return scaled_loss, (loss, logits)
 
-    (loss, logits), grads = nnx.value_and_grad(loss_fn, has_aux=True)(model)
-    optimizer.update(model, grads)
+    (_, (loss, logits)), grads = nnx.value_and_grad(loss_fn, has_aux=True)(model)
+    grads = _apply_optimizer_step(model, optimizer, grads, loss, old_batch_stats, loss_scale)
     acc = _accuracy(logits, labels)
     return loss, logits, grads, acc
 
@@ -271,9 +494,10 @@ def train_step(
     mixup=None,
     rng=None,
     preprocess=None,
+    loss_scale=None,
 ):
     loss, _, _, acc = _train_step_impl(
-        model, optimizer, images, labels, smoothing, amp, mixup, rng, preprocess
+        model, optimizer, images, labels, smoothing, amp, mixup, rng, preprocess, loss_scale
     )
     return loss, acc
 
@@ -289,12 +513,31 @@ def train_step_with_metrics(
     mixup=None,
     rng=None,
     preprocess=None,
+    loss_scale=None,
 ):
     """Executes a training step, computing pre-clipping grad_norm for monitoring."""
     loss, _, grads, acc = _train_step_impl(
-        model, optimizer, images, labels, smoothing, amp, mixup, rng, preprocess
+        model, optimizer, images, labels, smoothing, amp, mixup, rng, preprocess, loss_scale
     )
     return StepMetrics(loss=loss, accuracy=acc, grad_norm=optax.tree.norm(grads))
+
+
+def _train_step_with_loss_scale(
+    model,
+    optimizer,
+    loss_scale,
+    images,
+    labels,
+    smoothing=0.0,
+    amp=False,
+    mixup=None,
+    rng=None,
+    preprocess=None,
+):
+    loss, _, _, acc = _train_step_impl(
+        model, optimizer, images, labels, smoothing, amp, mixup, rng, preprocess, loss_scale
+    )
+    return loss, acc
 
 
 @nnx.jit(static_argnames=("amp", "preprocess"))
@@ -315,8 +558,25 @@ def eval_step(model, images, labels, amp=False, valid=None, preprocess=None):
     return ((losses * weights).sum() / valid_count, (correct * weights).sum() / valid_count)
 
 
-def make_cached_train_step(model, optimizer, amp=False, mixup=None, preprocess=None):
+def make_cached_train_step(
+    model, optimizer, amp=False, mixup=None, preprocess=None, *, loss_scale=None
+):
     """Create one cached JIT train step with AMP, batch mixing, and preprocessing bound."""
+    if loss_scale is not None:
+        return nnx.jit_partial(
+            functools.partial(
+                _train_step_with_loss_scale, amp=amp, mixup=mixup, preprocess=preprocess
+            ),
+            model,
+            optimizer,
+            loss_scale,
+            # jit_partial packs bound arguments into one leading argument; positional
+            # smoothing follows images and labels at index 3 of the compiled call.
+            static_argnums=(3,),
+            static_argnames=("smoothing", "amp", "mixup", "preprocess"),
+            graph=True,
+            graph_updates=False,
+        )
     return nnx.jit_partial(
         functools.partial(train_step.__wrapped__, amp=amp, mixup=mixup, preprocess=preprocess),
         model,
@@ -350,10 +610,20 @@ def _init_runtime(args):
     return jax.process_index(), jax.process_count(), jax.local_devices(), jax.devices()
 
 
-def _print_setup(args, rank, world_size, local_devices, total_devices, global_batch_size):
+def _print_setup(
+    args, rank, world_size, local_devices, total_devices, global_batch_size, amp_dtype=None
+):
     """Print the MaxText-style run banner on the coordinator host."""
     if rank != 0:
         return
+    amp_label = "disabled (float32)" if amp_dtype is None else jnp.dtype(amp_dtype).name
+    if amp_dtype == jnp.float16:
+        amp_label += " + dynamic loss scaling"
+    local_batch_label = (
+        f"{args.batch_size} x {args.grad_accum_steps} accum"
+        if args.grad_accum_steps > 1
+        else str(args.batch_size)
+    )
     print("=== JAX Distributed Training Setup (MaxText / MaxDiffusion Pipeline) ===")
     print(
         f"  Parallel mode:       {'FSDP (ZeRO-3 Sharded)' if args.fsdp else 'DDP (Replicated Weights)'}"
@@ -361,10 +631,10 @@ def _print_setup(args, rank, world_size, local_devices, total_devices, global_ba
     print(f"  Hosts (processes):   {world_size}")
     print(f"  Total devices:       {len(total_devices)} (devices: {[d.id for d in total_devices]})")
     print(f"  Local devices/host:  {len(local_devices)}")
-    print(f"  Process-local batch: {args.batch_size}")
+    print(f"  Process-local batch: {local_batch_label}")
     print(f"  Global batch size:   {global_batch_size}")
     print(f"  Architecture:        {args.model} (classes: {args.num_classes})")
-    print(f"  AMP (bfloat16):      {args.amp}")
+    print(f"  AMP precision:       {amp_label}")
     print("=========================================================================")
 
 
@@ -395,14 +665,34 @@ def _create_preprocess(args):
     )
 
 
-def _create_shardings(total_devices):
+def _create_shardings(total_devices, grad_accum_steps=1):
     """Build the 1-D data-parallel mesh and the SPMD shardings used by the run."""
     mesh = jax.sharding.Mesh(total_devices, ("data",))
     P = jax.sharding.PartitionSpec
-    data_sharding = jax.sharding.NamedSharding(mesh, P("data", None, None, None))
-    train_label_sharding = jax.sharding.NamedSharding(mesh, P("data"))
+    eval_data_sharding = jax.sharding.NamedSharding(mesh, P("data", None, None, None))
     eval_label_sharding = jax.sharding.NamedSharding(mesh, P("data"))
-    return mesh, data_sharding, train_label_sharding, eval_label_sharding
+    if grad_accum_steps > 1:
+        train_data_sharding = jax.sharding.NamedSharding(mesh, P(None, "data", None, None, None))
+        train_label_sharding = jax.sharding.NamedSharding(mesh, P(None, "data"))
+    else:
+        train_data_sharding = eval_data_sharding
+        train_label_sharding = eval_label_sharding
+    return mesh, train_data_sharding, train_label_sharding, eval_data_sharding, eval_label_sharding
+
+
+def _stack_microbatches(data_iter, grad_accum_steps):
+    """Group ``grad_accum_steps`` micro-batches along a leading axis for scanned accumulation."""
+    if grad_accum_steps <= 1:
+        yield from data_iter
+        return
+    while True:
+        micros = []
+        for _ in range(grad_accum_steps):
+            try:
+                micros.append(next(data_iter))
+            except StopIteration:
+                return
+        yield {key: np.stack([batch[key] for batch in micros], axis=0) for key in micros[0]}
 
 
 def _create_model(args):
@@ -462,7 +752,9 @@ def _create_train_loader(args, rank, local_devices):
         normalize=False,
     )
     steps_per_epoch = (
-        args.steps_per_epoch if args.steps_per_epoch is not None else max(1, len(loader))
+        args.steps_per_epoch
+        if args.steps_per_epoch is not None
+        else max(1, len(loader) // args.grad_accum_steps)
     )
     return loader, steps_per_epoch
 
@@ -549,16 +841,23 @@ def main(argv=None):
     args = parse_args(argv)
 
     rank, world_size, local_devices, total_devices = _init_runtime(args)
-    global_batch_size = args.batch_size * world_size
-    _print_setup(args, rank, world_size, local_devices, total_devices, global_batch_size)
+    amp_dtype = resolve_amp_dtype(args.amp, args.amp_dtype)
+    global_batch_size = args.batch_size * args.grad_accum_steps * world_size
+    _print_setup(
+        args, rank, world_size, local_devices, total_devices, global_batch_size, amp_dtype=amp_dtype
+    )
 
     mixup = _create_mixup(args)
     # Loaders yield uint8 images; compiled steps normalize them and erase training
     # samples on device, like timm's prefetcher.
     preprocess = _create_preprocess(args)
-    mesh, data_sharding, train_label_sharding, eval_label_sharding = _create_shardings(
-        total_devices
-    )
+    (
+        mesh,
+        train_data_sharding,
+        train_label_sharding,
+        eval_data_sharding,
+        eval_label_sharding,
+    ) = _create_shardings(total_devices, args.grad_accum_steps)
 
     model = _create_model(args)
     train_loader, steps_per_epoch = _create_train_loader(args, rank, local_devices)
@@ -576,6 +875,7 @@ def main(argv=None):
         warmup_lr=args.warmup_lr,
         min_lr=args.min_lr,
     )
+    loss_scale = DynamicLossScale() if amp_dtype == jnp.float16 else None
     # Step-numbered checkpoint manager with retention; when validation runs,
     # additionally retain the epoch with the best val accuracy.
     output_dir = os.path.join(args.output, args.experiment or args.model)
@@ -595,7 +895,7 @@ def main(argv=None):
             _write_run_config(args, output_dir)
 
         global_step = start_epoch * steps_per_epoch
-        train_loader.set_start_step(global_step)
+        train_loader.set_start_step(global_step * args.grad_accum_steps)
         train_loader.start_prefetch()
 
         # Apply FSDP sharding after any resume so restored arrays get sharded too.
@@ -606,7 +906,12 @@ def main(argv=None):
         # One cached JIT train step and (optionally) one cached JIT eval step.
         model.train()
         cached_train_step = make_cached_train_step(
-            model, optimizer, amp=args.amp, mixup=mixup, preprocess=preprocess
+            model,
+            optimizer,
+            amp=amp_dtype,
+            mixup=mixup,
+            preprocess=preprocess,
+            loss_scale=loss_scale,
         )
         train_rng = (
             jax.random.fold_in(jax.random.key(args.seed), rank)
@@ -615,7 +920,7 @@ def main(argv=None):
         )
         model.eval()
         cached_eval_step = (
-            make_cached_eval_step(model, amp=args.amp, preprocess=preprocess)
+            make_cached_eval_step(model, amp=amp_dtype, preprocess=preprocess)
             if val_loader is not None
             else None
         )
@@ -623,7 +928,10 @@ def main(argv=None):
 
         # Async host-to-device prefetch pipeline (MaxText pattern).
         device_data_stream = prefetch_to_device(
-            iter(train_loader), data_sharding, train_label_sharding, prefetch_size=args.prefetch
+            _stack_microbatches(iter(train_loader), args.grad_accum_steps),
+            train_data_sharding,
+            train_label_sharding,
+            prefetch_size=args.prefetch,
         )
 
         for epoch in range(start_epoch, args.epochs):
@@ -718,7 +1026,7 @@ def main(argv=None):
             v_acc_avg = None
             if val_loader is not None and cached_eval_step is not None:
                 v_loss_avg, v_acc_avg = _validate(
-                    args, val_loader, cached_eval_step, data_sharding, eval_label_sharding
+                    args, val_loader, cached_eval_step, eval_data_sharding, eval_label_sharding
                 )
                 if rank == 0:
                     msg += f" | val loss {v_loss_avg:.4f} val acc {v_acc_avg:.4f}"

@@ -61,11 +61,13 @@ class EvoNorm2dS0(nnx.Module):
 
     def __call__(self, x):
         B, H, W, C = x.shape
-        g = x.astype(jnp.promote_types(x.dtype, jnp.float32)).reshape(B, H, W, self.groups, -1)
+        acc = jnp.promote_types(x.dtype, jnp.float32)
+        xf = x.astype(acc)
+        g = xf.reshape(B, H, W, self.groups, -1)
         std = jnp.sqrt(g.var(axis=(1, 2, 4), keepdims=True) + self.eps)
-        std = jnp.broadcast_to(std, g.shape).reshape(B, H, W, C).astype(x.dtype)
-        x = x * jax.nn.sigmoid(x * self.v[...]) / std
-        return x * self.scale[...] + self.bias[...]
+        std = jnp.broadcast_to(std, g.shape).reshape(B, H, W, C)
+        y = xf * jax.nn.sigmoid(xf * self.v[...].astype(acc)) / std
+        return (y * self.scale[...].astype(acc) + self.bias[...].astype(acc)).astype(x.dtype)
 
 
 class FilterResponseNormTlu2d(nnx.Module):
@@ -78,10 +80,11 @@ class FilterResponseNormTlu2d(nnx.Module):
         self.eps = eps
 
     def __call__(self, x):
-        acc = x.astype(jnp.promote_types(x.dtype, jnp.float32))
-        rms = jax.lax.rsqrt(jnp.mean(acc * acc, axis=(1, 2), keepdims=True) + self.eps)
-        x = x * rms.astype(x.dtype) * self.scale[...] + self.bias[...]
-        return jnp.maximum(x, self.tau[...])
+        acc = jnp.promote_types(x.dtype, jnp.float32)
+        xf = x.astype(acc)
+        rms = jax.lax.rsqrt(jnp.mean(xf * xf, axis=(1, 2), keepdims=True) + self.eps)
+        y = xf * rms * self.scale[...].astype(acc) + self.bias[...].astype(acc)
+        return jnp.maximum(y, self.tau[...].astype(acc)).astype(x.dtype)
 
 
 class NormAct(nnx.Module):

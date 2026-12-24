@@ -78,3 +78,29 @@ def test_evaluate_rejects_empty_loader(eval_data):
     model, _, _, _ = eval_data
     with pytest.raises(ValueError, match="no samples"):
         scripts_common.evaluate(model, [])
+
+
+@pytest.mark.parametrize("amp", [False, jnp.bfloat16, jnp.float16])
+def test_evaluate_uint8_device_preprocess_matches_float32(eval_data, amp):
+    model, _, labels, _ = eval_data
+    uint8_images = np.random.default_rng(7).integers(0, 256, (5, 2, 2, 3), dtype=np.uint8)
+    data_config = {"mean": (0.485, 0.456, 0.406), "std": (0.229, 0.224, 0.225)}
+    preprocess = scripts_common.eval_preprocess(data_config)
+    float_images = (
+        uint8_images.astype(np.float32) / 255.0 - np.asarray(data_config["mean"], np.float32)
+    ) / np.asarray(data_config["std"], np.float32)
+    uint8_batches = [
+        {"image": uint8_images[s : s + 2], "label": np.asarray(labels[s : s + 2])}
+        for s in range(0, 5, 2)
+    ]
+    float_batches = [
+        {"image": float_images[s : s + 2], "label": np.asarray(labels[s : s + 2])}
+        for s in range(0, 5, 2)
+    ]
+    actual = scripts_common.evaluate(
+        model, uint8_batches, amp=amp, log_freq=0, preprocess=preprocess
+    )
+    expected = scripts_common.evaluate(model, float_batches, amp=amp, log_freq=0)
+    assert actual["loss"] == pytest.approx(expected["loss"], rel=1e-5, abs=1e-5)
+    assert actual["top1"] == expected["top1"]
+    assert actual["top5"] == expected["top5"]

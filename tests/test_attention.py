@@ -140,3 +140,86 @@ def test_attention_supports_value_heads_of_another_width(dtype):
     np.testing.assert_allclose(
         np.asarray(actual, np.float64), expected, rtol=tolerance, atol=tolerance
     )
+
+
+def test_gpu_compute_capability_parsing(monkeypatch):
+    class FakeDevice:
+        def __init__(self, cc):
+            self.compute_capability = cc
+
+    monkeypatch.setattr(attention.jax, "default_backend", lambda: "cpu")
+    assert attention.gpu_compute_capability() is None
+
+    monkeypatch.setattr(attention.jax, "default_backend", lambda: "gpu")
+    monkeypatch.setattr(attention.jax, "devices", lambda: [FakeDevice("7.5")])
+    assert attention.gpu_compute_capability() == (7, 5)
+    monkeypatch.setattr(attention.jax, "devices", lambda: [FakeDevice("12.0")])
+    assert attention.gpu_compute_capability() == (12, 0)
+    monkeypatch.setattr(attention.jax, "devices", lambda: [FakeDevice(None)])
+    assert attention.gpu_compute_capability() is None
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
+def test_ampere_gpu_uses_tokamax_auto_for_bf16_and_fp16(monkeypatch, dtype):
+    tokamax_calls, flax_calls = [], []
+
+    def tokamax_attention(query, key, value, *, bias, implementation):
+        tokamax_calls.append(implementation)
+        return attention._xla_attention(query, key, value, bias)
+
+    def flax_attention(query, key, value, *, bias=None):
+        flax_calls.append(query.shape)
+        return attention._xla_attention(query, key, value, bias)
+
+    monkeypatch.setattr(attention.jax, "default_backend", lambda: "gpu")
+    monkeypatch.setattr(attention, "gpu_compute_capability", lambda: (8, 0))
+    monkeypatch.setattr(attention, "_get_tokamax_attention", lambda: tokamax_attention)
+    monkeypatch.setattr(attention.nnx, "dot_product_attention", flax_attention)
+    args = _inputs(17, 17, 2, 16, dtype, True)
+    actual = jax.jit(attention.dot_product_attention)(*args)
+    expected = jax.jit(attention._xla_attention)(*args)
+    np.testing.assert_array_equal(actual, expected)
+    assert tokamax_calls == [None] and flax_calls == []
+
+
+def test_pre_ampere_gpu_dispatches_fp16_xla_or_chunked_and_safe_bf16(monkeypatch):
+    tokamax_calls, flax_calls = [], []
+
+    def tokamax_attention(query, key, value, *, bias, implementation):
+        tokamax_calls.append(implementation)
+        return jnp.zeros_like(query)
+
+    def flax_attention(query, key, value, *, bias=None):
+        flax_calls.append(query.shape[1])
+        return jnp.zeros_like(query)
+
+    monkeypatch.setattr(attention.jax, "default_backend", lambda: "gpu")
+    monkeypatch.setattr(attention, "gpu_compute_capability", lambda: (7, 5))
+    monkeypatch.setattr(attention, "_get_tokamax_attention", lambda: tokamax_attention)
+    monkeypatch.setattr(attention.nnx, "dot_product_attention", flax_attention)
+
+    short_fp16 = _inputs(64, 64, 2, 16, jnp.float16, False)
+    jax.jit(attention.dot_product_attention)(*short_fp16)
+    assert tokamax_calls == [] and flax_calls == [64]
+
+    long_fp16 = _inputs(577, 577, 1, 8, jnp.float16, False)
+    jax.jit(attention.dot_product_attention)(*long_fp16)
+    assert tokamax_calls == ["xla_chunked"] and flax_calls == [64]
+
+    # Pre-Ampere GPUs (sm_75) lack BF16_BF16_F32 Tensor Core preset; bf16 uses safe XLA path.
+    bf16_args = _inputs(17, 17, 2, 16, jnp.bfloat16, True)
+    out_bf16 = jax.jit(attention.dot_product_attention)(*bf16_args)
+    assert out_bf16.dtype == jnp.bfloat16 and bool(jnp.isfinite(out_bf16).all())
+    assert tokamax_calls == ["xla_chunked"] and flax_calls == [64]
+
+
+def test_cpu_fp16_attention_jits_without_unsupported_dot_preset():
+    args = _inputs(17, 17, 2, 16, jnp.float16, True)
+    actual = jax.jit(attention.dot_product_attention)(*args)
+    assert actual.dtype == jnp.float16 and bool(jnp.isfinite(actual).all())
+    grads = jax.jit(
+        jax.grad(
+            lambda ops: jnp.square(attention.dot_product_attention(*ops).astype(jnp.float32)).sum()
+        )
+    )(args)
+    assert all(bool(jnp.isfinite(g).all()) for g in grads)

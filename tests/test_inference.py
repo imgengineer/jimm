@@ -38,3 +38,27 @@ def test_cached_predictions_match_separate_operations(amp, output_type, topk):
         np.testing.assert_array_equal(actual_indices, expected_indices)
     assert model.head.dtype is None
     np.testing.assert_array_equal(model.bn.mean[...], jnp.zeros(3))
+
+
+@pytest.mark.parametrize("amp", [False, jnp.bfloat16, jnp.float16])
+def test_predict_uint8_device_preprocess_matches_float32(amp):
+    from jimm.scripts_common import eval_preprocess
+
+    class Model(nnx.Module):
+        def __init__(self):
+            self.head = nnx.Linear(3, 6, rngs=nnx.Rngs(0))
+
+        def __call__(self, images):
+            return self.head(images.mean(axis=(1, 2)))
+
+    model = Model()
+    model.eval()
+    cfg = {"mean": (0.5, 0.5, 0.5), "std": (0.25, 0.25, 0.25)}
+    preprocess = eval_preprocess(cfg)
+    raw = np.random.default_rng(3).integers(0, 256, (3, 4, 4, 3), dtype=np.uint8)
+    normed = (raw.astype(np.float32) / 255.0 - 0.5) / 0.25
+
+    scores_u8, idx_u8 = _predict(model, jnp.asarray(raw), amp=amp, topk=3, preprocess=preprocess)
+    scores_f32, idx_f32 = _predict(model, jnp.asarray(normed), amp=amp, topk=3)
+    np.testing.assert_allclose(scores_u8, scores_f32, rtol=1e-4, atol=1e-4)
+    np.testing.assert_array_equal(idx_u8, idx_f32)

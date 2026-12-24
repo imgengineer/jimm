@@ -97,7 +97,11 @@ class CondConv(nnx.Module):
         self.kernel = nnx.Param(init(rngs.params(), (math.prod(self.shape), experts)))
 
     def __call__(self, x, routing):
-        w = (routing @ self.kernel[...].T).reshape(-1, *self.shape).transpose(0, 3, 4, 2, 1)
+        w = (
+            (routing @ self.kernel[...].astype(routing.dtype).T)
+            .reshape(-1, *self.shape)
+            .transpose(0, 3, 4, 2, 1)
+        )
 
         def conv(xi, wi):
             return jax.lax.conv_general_dilated(
@@ -170,14 +174,16 @@ class EvoNorm2dS0(nnx.Module):
         self.v = nnx.Param(jnp.ones((chs,))) if apply_act else None
 
     def __call__(self, x):
+        acc = jnp.promote_types(x.dtype, jnp.float32)
+        xf = x.astype(acc)
         if self.v is not None:
             B, H, W, C = x.shape
-            g = x.reshape(B, H, W, self.groups, C // self.groups).astype(jnp.float32)
+            g = xf.reshape(B, H, W, self.groups, C // self.groups)
             var = jnp.var(g, axis=(1, 2, 4), keepdims=True)
             std = jnp.sqrt(var + self.eps)
-            std = jnp.broadcast_to(std, g.shape).reshape(x.shape).astype(x.dtype)
-            x = x * nnx.sigmoid(x * self.v[...]) / std
-        return x * self.scale[...] + self.bias[...]
+            std = jnp.broadcast_to(std, g.shape).reshape(x.shape)
+            xf = xf * nnx.sigmoid(xf * self.v[...].astype(acc)) / std
+        return (xf * self.scale[...].astype(acc) + self.bias[...].astype(acc)).astype(x.dtype)
 
 
 def _norm_act(norm, chs, act, apply_act=True, *, rngs):
@@ -267,7 +273,10 @@ class GlobalContext(nnx.Module):
 
     def __call__(self, x):
         B, H, W, C = x.shape
-        attn = jax.nn.softmax(self.conv_attn(x).reshape(B, H * W), axis=-1)
+        acc = jnp.promote_types(x.dtype, jnp.float32)
+        attn = jax.nn.softmax(self.conv_attn(x).reshape(B, H * W).astype(acc), axis=-1).astype(
+            x.dtype
+        )
         context = jnp.einsum("bnc,bn->bc", x.reshape(B, H * W, C), attn)[:, None, None, :]
         return x * nnx.sigmoid(self.mlp_scale(context))
 

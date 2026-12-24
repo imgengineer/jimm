@@ -37,10 +37,11 @@ class TalkingHeadAttn(nnx.Module):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads)
         q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-        logits = jnp.einsum("bqhd,bkhd->bhqk", q * (C // self.num_heads) ** -0.5, k)
-        logits = _mix_heads(
-            logits.astype(jnp.promote_types(logits.dtype, jnp.float32)), self.proj_l
+        acc = jnp.promote_types(q.dtype, jnp.float32)
+        logits = jnp.einsum(
+            "bqhd,bkhd->bhqk", q * (C // self.num_heads) ** -0.5, k, preferred_element_type=acc
         )
+        logits = _mix_heads(logits, self.proj_l)
         weights = _mix_heads(jax.nn.softmax(logits, axis=-1), self.proj_w).astype(v.dtype)
         return self.proj(jnp.einsum("bhqk,bkhd->bqhd", weights, v).reshape(B, N, C))
 

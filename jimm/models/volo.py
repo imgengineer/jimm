@@ -68,7 +68,8 @@ class OutlookAttention(nnx.Module):
             axis=3,
         ).reshape(B, h * w, k * k, nh, C // nh)
         attn = self.attn(_avg_pool_ceil(x, s)).reshape(B, h * w, nh, k * k, k * k)
-        attn = jax.nn.softmax(attn * self.scale, axis=-1)
+        acc = jnp.promote_types(attn.dtype, jnp.float32)
+        attn = jax.nn.softmax(attn.astype(acc) * self.scale, axis=-1).astype(patches.dtype)
         out = jnp.einsum("bnhij,bnjhc->bnihc", attn, patches).reshape(B, h, w, k * k, C)
         # Fold: overlapping contributions add up.
         folded = jnp.zeros((B, max(Hp, H + 2 * p), max(Wp, W + 2 * p), C), out.dtype)

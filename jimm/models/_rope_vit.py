@@ -88,7 +88,11 @@ class RopeAttention(nnx.Module):
         q, k = apply_rope(q, rope), apply_rope(k, rope)
         if self.attn_drop_rate and not self.attn_drop.deterministic:
             q, k, v = (t.transpose(0, 2, 1, 3) for t in (q, k, v))
-            attn = nnx.softmax((q * self.head_dim**-0.5) @ k.swapaxes(-1, -2), axis=-1)
+            acc = jnp.promote_types(q.dtype, jnp.float32)
+            logits = jnp.matmul(
+                q * self.head_dim**-0.5, k.swapaxes(-1, -2), preferred_element_type=acc
+            )
+            attn = nnx.softmax(logits, axis=-1).astype(v.dtype)
             x = (self.attn_drop(attn) @ v).transpose(0, 2, 1, 3)
         else:
             x = dot_product_attention(q, k, v)

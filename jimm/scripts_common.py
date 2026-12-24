@@ -15,8 +15,9 @@ from .compilation import configure_compilation_cache
 from .data import IMAGENET_MEAN, IMAGENET_STD, create_loader
 from .loss import _cross_entropy_losses
 from .prefetch import prefetch_stream
+from .preprocess import ImagePreprocess, preprocess_images
 from .registry import create_model, get_default_cfg
-from .train import _forward_with_precision
+from .train import _forward_with_precision, resolve_amp_dtype
 from .train_cli import ParseKwargs
 from .weights import load_pretrained
 
@@ -30,10 +31,12 @@ __all__ = [
     "check_device",
     "configure_compilation_cache",
     "create_eval_model",
+    "eval_preprocess",
     "evaluate",
     "model_param_count",
     "prefetch_batches",
     "print_result",
+    "resolve_amp_dtype",
     "resolve_data_config",
     "resolve_data_root",
     "setup_logging",
@@ -112,7 +115,13 @@ def add_runtime_args(parser, log_freq=10, results=True):
         default="",
         help="cpu/gpu hint; JAX selects the backend, override with JAX_PLATFORMS",
     )
-    parser.add_argument("--amp", action="store_true", help="bfloat16 compute")
+    parser.add_argument("--amp", action="store_true", help="enable mixed-precision compute")
+    parser.add_argument(
+        "--amp-dtype",
+        default="auto",
+        choices=("auto", "bfloat16", "float16"),
+        help="AMP compute dtype (auto uses float16 on pre-Ampere GPUs like T4, bfloat16 otherwise)",
+    )
     parser.add_argument(
         "--prefetch", type=int, default=2, help="batches to queue on device ahead of compute"
     )
@@ -194,7 +203,12 @@ def create_eval_model(args, data_config):
     return model
 
 
-def build_eval_loader(args, data_config, root=None):
+def eval_preprocess(data_config):
+    """Device-side normalization matching ``build_eval_loader(..., normalize=False)``."""
+    return ImagePreprocess(mean=tuple(data_config["mean"]), std=tuple(data_config["std"]))
+
+
+def build_eval_loader(args, data_config, root=None, *, normalize=True):
     return create_loader(
         root or resolve_data_root(args),
         args.batch_size,
@@ -206,7 +220,7 @@ def build_eval_loader(args, data_config, root=None):
         std=data_config["std"],
         num_workers=args.workers,
         seed=args.seed,
-        normalize=True,
+        normalize=normalize,
     )
 
 
@@ -214,8 +228,9 @@ def model_param_count(model):
     return sum(leaf.size for leaf in jax.tree.leaves(nnx.state(model, nnx.Param)))
 
 
-@nnx.jit(static_argnames=("amp",), graph=True, graph_updates=True)
-def _eval_step(model, images, labels, totals, amp=False):
+@nnx.jit(static_argnames=("amp", "preprocess"), graph=True, graph_updates=True)
+def _eval_step(model, images, labels, totals, amp=False, preprocess=None):
+    images = preprocess_images(images, preprocess, None, training=False)
     logits = _forward_with_precision(model, images, amp)
     losses = _cross_entropy_losses(logits, labels)
     topk = min(5, logits.shape[-1])
@@ -234,7 +249,7 @@ def prefetch_batches(loader, prefetch_size=2):
     yield from prefetch_stream(loader, _put, prefetch_size)
 
 
-def evaluate(model, loader, amp=False, log_freq=10, logger=None, prefetch=2):
+def evaluate(model, loader, amp=False, log_freq=10, logger=None, prefetch=2, preprocess=None):
     """Run top-1/top-5 evaluation; device metrics sync only for logs and the return."""
     eval_step = nnx.cached_partial(_eval_step, model, graph=True, graph_updates=True)
     total_loss = jnp.zeros((), jnp.float32)
@@ -243,7 +258,9 @@ def evaluate(model, loader, amp=False, log_freq=10, logger=None, prefetch=2):
     samples = 0
     start = time.perf_counter()
     for batch_index, (images, labels) in enumerate(prefetch_batches(loader, prefetch)):
-        total_loss, top1, top5 = eval_step(images, labels, (total_loss, top1, top5), amp=amp)
+        total_loss, top1, top5 = eval_step(
+            images, labels, (total_loss, top1, top5), amp=amp, preprocess=preprocess
+        )
         samples += images.shape[0]
         if logger is not None and log_freq > 0 and (batch_index + 1) % log_freq == 0:
             done_loss, done_top1 = jax.device_get((total_loss, top1))

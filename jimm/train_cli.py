@@ -64,6 +64,12 @@ def parse_args(argv=None):
         "-vb", "--validation-batch-size", type=int, help="validation batch size per host"
     )
     group.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=1,
+        help="number of micro-batches to accumulate per optimizer step",
+    )
+    group.add_argument(
         "--gp", "--global-pool", dest="global_pool", help="model global pooling override"
     )
     group.add_argument(
@@ -162,12 +168,18 @@ def parse_args(argv=None):
         "--amp",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="enable AMP bfloat16 compute on Tensor Cores",
+        help="enable AMP mixed-precision compute on Tensor Cores",
+    )
+    group.add_argument(
+        "--amp-dtype",
+        default="auto",
+        choices=("auto", "bfloat16", "float16"),
+        help="AMP compute dtype (auto uses float16 on pre-Ampere GPUs like T4, bfloat16 otherwise)",
     )
     group.add_argument(
         "--attn-autotune",
         action="store_true",
-        help="autotune bfloat16 Tokamax attention kernels for new shapes (slower first compile)",
+        help="autotune Tokamax attention kernels for new shapes on Ampere+ GPUs (slower compile)",
     )
     group.add_argument(
         "--compilation-cache",
@@ -291,6 +303,7 @@ def parse_args(argv=None):
         "epochs",
         "batch_size",
         "validation_batch_size",
+        "grad_accum_steps",
         "img_size",
         "num_classes",
         "prefetch",

@@ -118,9 +118,12 @@ class GlobalResponseNorm(nnx.Module):
         self.beta = nnx.Param(jnp.zeros(dim))
 
     def __call__(self, x):
-        gx = jnp.sqrt(jnp.sum(x**2, axis=(1, 2), keepdims=True))
+        acc = jnp.promote_types(x.dtype, jnp.float32)
+        xf = x.astype(acc)
+        gx = jnp.sqrt(jnp.sum(jnp.square(xf), axis=(1, 2), keepdims=True))
         nx = gx / (jnp.mean(gx, axis=-1, keepdims=True) + 1e-6)
-        return x + self.beta[...] + self.gamma[...] * (x * nx)
+        y = xf + self.beta[...].astype(acc) + self.gamma[...].astype(acc) * (xf * nx)
+        return y.astype(x.dtype)
 
 
 class PosConv(nnx.Module):
@@ -157,7 +160,9 @@ class SpatialTransformerBlock(nnx.Module):
         t = self.pos_embed(self.norm1(x))
         qkv = self.qkv(t).reshape(B, H * W, 3)
         q, k, v = qkv[..., 0], qkv[..., 1], qkv[..., 2]  # [B, HW]
-        attn = jax.nn.softmax(q @ k.T, axis=-1)  # [B, B]
+        acc = jnp.promote_types(q.dtype, jnp.float32)
+        logits = jnp.matmul(q, k.T, preferred_element_type=acc)
+        attn = jax.nn.softmax(logits, axis=-1).astype(v.dtype)  # [B, B]
         x = x + (attn @ v).reshape(B, H, W, 1)
         return x + self.mlp(self.norm2(x))
 

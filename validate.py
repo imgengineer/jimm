@@ -21,8 +21,10 @@ from jimm.scripts_common import (
     check_device,
     configure_compilation_cache,
     create_eval_model,
+    eval_preprocess,
     evaluate,
     print_result,
+    resolve_amp_dtype,
     resolve_data_config,
     setup_logging,
     write_results_file,
@@ -49,9 +51,11 @@ def main(argv=None):
     if args.batch_size <= 0 or args.workers < 0 or args.prefetch < 0:
         raise SystemExit("--batch-size must be positive and --workers/--prefetch non-negative")
 
+    amp = resolve_amp_dtype(args.amp, args.amp_dtype)
     data_config = resolve_data_config(args)
     model = create_eval_model(args, data_config)
-    loader = build_eval_loader(args, data_config)
+    preprocess = eval_preprocess(data_config)
+    loader = build_eval_loader(args, data_config, normalize=False)
     try:
         logger.info(
             "Validating %s (%d classes, %dx%d, crop %.3f, %s) on %s",
@@ -66,10 +70,11 @@ def main(argv=None):
         metrics = evaluate(
             model,
             loader,
-            amp=args.amp,
+            amp=amp,
             log_freq=args.log_freq,
             logger=logger,
             prefetch=args.prefetch,
+            preprocess=preprocess,
         )
     finally:
         loader.close()

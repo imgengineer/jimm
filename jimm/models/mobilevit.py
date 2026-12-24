@@ -125,7 +125,8 @@ class LinearSelfAttention(nnx.Module):
         # x: (B, patch_area, num_patches, C)
         qkv = self.qkv(x)
         query, key, value = qkv[..., :1], qkv[..., 1 : 1 + self.dim], qkv[..., 1 + self.dim :]
-        scores = self.attn_drop(jax.nn.softmax(query, axis=-1))
+        acc = jnp.promote_types(query.dtype, jnp.float32)
+        scores = self.attn_drop(jax.nn.softmax(query.astype(acc), axis=-2).astype(key.dtype))
         context = jnp.sum(key * scores, axis=-2, keepdims=True)
         return self.out_drop(self.out_proj(nnx.relu(value) * context))
 

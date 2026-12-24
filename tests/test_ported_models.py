@@ -109,3 +109,68 @@ def test_sequencer_lstm2d_matches_reference_bilstm(shape):
         jax.tree.leaves(nnx.state(actual_grads)), jax.tree.leaves(nnx.state(expected_grads))
     ):
         np.testing.assert_allclose(actual_leaf, expected_leaf, rtol=1e-5, atol=1e-5)
+
+
+def test_mobilevitv2_linear_self_attention_normalizes_over_patches_with_query_grads():
+    from jimm.models.mobilevit import LinearSelfAttention
+
+    attn = LinearSelfAttention(dim=16, rngs=nnx.Rngs(0))
+    attn.eval()
+    x = jax.random.normal(jax.random.key(0), (2, 4, 9, 16), jnp.float32)
+
+    qkv = attn.qkv(x)
+    q, k, v = qkv[..., :1], qkv[..., 1:17], qkv[..., 17:]
+    scores = jax.nn.softmax(q, axis=-2)
+    context = jnp.sum(k * scores, axis=-2, keepdims=True)
+    expected = attn.out_proj(nnx.relu(v) * context)
+    np.testing.assert_allclose(attn(x), expected, rtol=1e-5, atol=1e-5)
+
+    # Softmax over the singleton channel axis previously made scores identically 1 and zeroed
+    # gradients into the query projection channel (column 0 of qkv.kernel).
+    grads = nnx.grad(lambda m: jnp.square(m(x)).sum())(attn)
+    assert float(jnp.abs(grads.qkv.kernel[:, 0]).max()) > 1e-4
+
+
+def test_fp16_l2_norm_and_grn_stay_finite_under_extremes():
+    from jimm.models import convnext, csatv2, edgenext, swiftformer
+
+    zeros = jnp.zeros((2, 16, 4, 8), jnp.float16)
+    large = jnp.full((2, 16, 4, 8), 500.0, jnp.float16)
+    for fn in (edgenext._l2_normalize, swiftformer._l2_normalize):
+        out_zero = fn(zeros, axis=1)
+        out_large = fn(large, axis=1)
+        assert out_zero.dtype == jnp.float16 and bool(jnp.isfinite(out_zero).all())
+        assert out_large.dtype == jnp.float16 and bool(jnp.isfinite(out_large).all())
+
+    # 56*56 * 10^2 = 313,600 > float16 max (65,504): GRN must accumulate squares in FP32.
+    big_map = jnp.full((1, 56, 56, 16), 10.0, jnp.float16)
+    for mod in (convnext.GRN(16), csatv2.GlobalResponseNorm(16)):
+        out = mod(big_map)
+        assert out.dtype == jnp.float16 and bool(jnp.isfinite(out).all())
+        grads = nnx.grad(lambda m: m(big_map).astype(jnp.float32).sum())(mod)
+        assert all(bool(jnp.isfinite(leaf).all()) for leaf in jax.tree.leaves(nnx.state(grads)))
+
+
+def test_eva_gqa_matches_repeated_kv():
+    from jimm.models.eva import EvaAttention
+
+    attn = EvaAttention(
+        dim=32,
+        num_heads=8,
+        qkv_bias=True,
+        qkv_fused=False,
+        num_prefix=0,
+        scale_norm=False,
+        rotate_half=False,
+        eps=1e-6,
+        num_kv_heads=2,
+        rngs=nnx.Rngs(0),
+    )
+    x = jax.random.normal(jax.random.key(2), (2, 17, 32), jnp.float32)
+    actual = attn(x)
+
+    q = attn.q_proj(x).reshape(2, 17, 8, 4)
+    k = jnp.repeat(attn.k_proj(x).reshape(2, 17, 2, 4), 4, axis=2)
+    v = jnp.repeat(attn.v_proj(x).reshape(2, 17, 2, 4), 4, axis=2)
+    expected = attn.proj(nnx.dot_product_attention(q, k, v).reshape(2, 17, 32))
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)

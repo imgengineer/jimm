@@ -891,6 +891,7 @@ def test_batchnorm_amp_eval_preserves_fp32_variance_precision():
     assert net.bn.dtype is None
 
 
+@pytest.mark.parametrize("amp_dtype", [jnp.bfloat16, jnp.float16])
 @pytest.mark.parametrize(
     "name,sz,kwargs",
     [
@@ -913,9 +914,14 @@ def test_batchnorm_amp_eval_preserves_fp32_variance_precision():
             {"embed_dim": (16, 24, 32), "depths": (1, 1, 1), "state_dim": (4, 3, 2)},
         ),
         ("halonet26t", 256, {}),
+        ("edgenext_xx_small", 256, {}),
+        ("efficientnet_cc_b0_4e", 224, {}),
+        ("swiftformer_xs", 224, {}),
+        ("xcit_nano_12_p16_224", 224, {}),
+        ("lambda_resnet26rpt_256", 256, {}),
     ],
 )
-def test_amp_has_no_fp32_conv_or_dot_leaks(name, sz, kwargs):
+def test_amp_has_no_fp32_conv_or_dot_leaks(name, sz, kwargs, amp_dtype):
     import warnings
 
     from jimm.train import _forward_with_precision
@@ -928,11 +934,168 @@ def test_amp_has_no_fp32_conv_or_dot_leaks(name, sz, kwargs):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", FutureWarning)
         jaxpr = jax.make_jaxpr(
-            lambda st, img: _forward_with_precision(nnx.merge(graphdef, st), img, amp=True)
+            lambda st, img: _forward_with_precision(nnx.merge(graphdef, st), img, amp=amp_dtype)
         )(state, x)
     assert not caught, f"{name} emitted FutureWarning under AMP: {[str(w.message) for w in caught]}"
     for eqn in jaxpr.jaxpr.eqns:
         if eqn.primitive.name in ("conv_general_dilated", "dot_general"):
-            assert eqn.invars[0].aval.dtype == jnp.bfloat16, (
-                f"{name}: {eqn.primitive.name} leaked {eqn.invars[0].aval.dtype} under AMP"
+            assert eqn.invars[0].aval.dtype == amp_dtype, (
+                f"{name}: {eqn.primitive.name} leaked {eqn.invars[0].aval.dtype} under {amp_dtype}"
             )
+            assert eqn.invars[1].aval.dtype == amp_dtype, (
+                f"{name}: {eqn.primitive.name} rhs leaked {eqn.invars[1].aval.dtype} under {amp_dtype}"
+            )
+
+
+def test_resolve_amp_dtype_auto_adapts_to_gpu_generation(monkeypatch):
+    import jimm.train as train_mod
+    from jimm.train import resolve_amp_dtype
+
+    assert resolve_amp_dtype(False, "auto") is None
+    assert resolve_amp_dtype(True, "float16") == jnp.float16
+    assert resolve_amp_dtype(True, "bfloat16") == jnp.bfloat16
+    assert resolve_amp_dtype(jnp.float16) == jnp.float16
+    assert resolve_amp_dtype("fp16") == jnp.float16
+    assert resolve_amp_dtype("bf16") == jnp.bfloat16
+
+    monkeypatch.setattr(train_mod, "gpu_compute_capability", lambda: (7, 5))
+    assert resolve_amp_dtype(True, "auto") == jnp.float16
+    assert resolve_amp_dtype("auto") == jnp.float16
+
+    monkeypatch.setattr(train_mod, "gpu_compute_capability", lambda: (8, 0))
+    assert resolve_amp_dtype(True, "auto") == jnp.bfloat16
+
+    monkeypatch.setattr(train_mod, "gpu_compute_capability", lambda: None)
+    assert resolve_amp_dtype(True, "auto") == jnp.bfloat16
+
+    with pytest.raises(ValueError, match="unsupported AMP dtype"):
+        resolve_amp_dtype(True, "int8")
+
+
+def test_fp16_dynamic_loss_scale_grows_and_skips_overflows():
+    from jimm.train import DynamicLossScale
+
+    class BNNet(nnx.Module):
+        def __init__(self):
+            rngs = nnx.Rngs(0)
+            self.conv = nnx.Conv(3, 4, (3, 3), rngs=rngs)
+            self.bn = nnx.BatchNorm(4, rngs=rngs)
+            self.fc = nnx.Linear(4, 3, rngs=rngs)
+
+        def __call__(self, x):
+            return self.fc(nnx.relu(self.bn(self.conv(x))).mean(axis=(1, 2)))
+
+    model = BNNet()
+    model.train()
+    opt = make_optimizer(model, 1e-2, 0.01, 1, 10)
+    loss_scale = DynamicLossScale(init_scale=64.0, growth_interval=2)
+    step = make_cached_train_step(model, opt, amp=jnp.float16, loss_scale=loss_scale)
+
+    images = jax.random.normal(jax.random.key(0), (2, 8, 8, 3), jnp.float32)
+    labels = jnp.array([0, 2], jnp.int32)
+
+    l1, _ = step(images, labels, 0.0)
+    assert bool(jnp.isfinite(l1))
+    assert float(loss_scale.scale[...]) == 64.0 and int(loss_scale.counter[...]) == 1
+    assert int(opt.step[...]) == 1
+
+    l2, _ = step(images, labels, 0.0)
+    assert bool(jnp.isfinite(l2))
+    assert float(loss_scale.scale[...]) == 128.0 and int(loss_scale.counter[...]) == 0
+    assert int(opt.step[...]) == 2
+
+    # Force FP16 gradient overflow via a large scale and verify full state rollback.
+    loss_scale.scale[...] = jnp.float32(2.0**20)
+    params_before = jax.tree.map(np.array, nnx.state(model, nnx.Param))
+    bn_before = jax.tree.map(np.array, nnx.state(model, nnx.BatchStat))
+    opt_before = jax.tree.map(np.array, nnx.state(opt))
+
+    step(images, labels, 0.0)
+    assert float(loss_scale.scale[...]) == 2.0**19 and int(loss_scale.counter[...]) == 0
+    assert int(opt.step[...]) == 2
+    for after, before in zip(
+        jax.tree.leaves(nnx.state(model, nnx.Param)), jax.tree.leaves(params_before)
+    ):
+        np.testing.assert_array_equal(after, before)
+    for after, before in zip(
+        jax.tree.leaves(nnx.state(model, nnx.BatchStat)), jax.tree.leaves(bn_before)
+    ):
+        np.testing.assert_array_equal(after, before)
+    for after, before in zip(jax.tree.leaves(nnx.state(opt)), jax.tree.leaves(opt_before)):
+        np.testing.assert_array_equal(after, before)
+
+
+def test_grad_accum_matches_full_batch_and_supports_fp16_stateful_models():
+    from jimm.layers import DropPath
+    from jimm.train import DynamicLossScale
+
+    class SimpleConvNet(nnx.Module):
+        def __init__(self):
+            rngs = nnx.Rngs(0)
+            self.conv = nnx.Conv(3, 8, (3, 3), rngs=rngs)
+            self.fc = nnx.Linear(8, 4, rngs=rngs)
+
+        def __call__(self, x):
+            return self.fc(nnx.relu(self.conv(x)).mean(axis=(1, 2)))
+
+    full_model = SimpleConvNet()
+    accum_model = nnx.clone(full_model)
+    full_opt = make_optimizer(full_model, 1e-2, 0.01, 1, 10)
+    accum_opt = make_optimizer(accum_model, 1e-2, 0.01, 1, 10)
+    images = jax.random.normal(jax.random.key(0), (8, 8, 8, 3), jnp.float32)
+    labels = jnp.array([0, 1, 2, 3, 1, 2, 3, 0], jnp.int32)
+
+    full_loss, full_acc = train_step(full_model, full_opt, images, labels, smoothing=0.1)
+    cached_accum = make_cached_train_step(accum_model, accum_opt)
+    accum_loss, accum_acc = cached_accum(images.reshape(2, 4, 8, 8, 3), labels.reshape(2, 4), 0.1)
+    np.testing.assert_allclose(float(accum_loss), float(full_loss), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(float(accum_acc), float(full_acc), rtol=1e-5, atol=1e-6)
+    for actual, expected in zip(
+        jax.tree.leaves(nnx.state(accum_model, nnx.Param)),
+        jax.tree.leaves(nnx.state(full_model, nnx.Param)),
+    ):
+        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+    # Stateful model with BatchNorm, DropPath, uint8 device preprocessing, Mixup, and FP16 loss scale.
+    class StatefulNet(nnx.Module):
+        def __init__(self):
+            rngs = nnx.Rngs(0)
+            self.conv = nnx.Conv(3, 4, (3, 3), rngs=rngs)
+            self.bn = nnx.BatchNorm(4, rngs=rngs)
+            self.dp = DropPath(0.2, rngs=rngs)
+            self.fc = nnx.Linear(4, 3, rngs=rngs)
+
+        def __call__(self, x):
+            h = nnx.relu(self.bn(self.conv(x)))
+            h = h + self.dp(h)
+            return self.fc(h.mean(axis=(1, 2)))
+
+    model = StatefulNet()
+    model.train()
+    opt = make_optimizer(model, 1e-2, 0.01, 1, 10)
+    loss_scale = DynamicLossScale(init_scale=64.0, growth_interval=2)
+    preprocess = ImagePreprocess(re_prob=0.5)
+    mixup = MixupCutmix(mixup_alpha=0.4, cutmix_alpha=0.4, num_classes=3)
+    step = make_cached_train_step(
+        model, opt, amp=jnp.float16, mixup=mixup, preprocess=preprocess, loss_scale=loss_scale
+    )
+    uint8_micros = jnp.asarray(
+        np.random.default_rng(0).integers(0, 256, (2, 4, 8, 8, 3), dtype=np.uint8)
+    )
+    micro_labels = jnp.array([[0, 1, 2, 0], [1, 2, 0, 1]], jnp.int32)
+    loss, _ = step(uint8_micros, micro_labels, 0.1, rng=jax.random.key(0))
+    assert bool(jnp.isfinite(loss)) and int(opt.step[...]) == 1
+
+    loss_scale.scale[...] = jnp.float32(2.0**20)
+    params_before = jax.tree.map(np.array, nnx.state(model, nnx.Param))
+    bn_before = jax.tree.map(np.array, nnx.state(model, nnx.BatchStat))
+    step(uint8_micros, micro_labels, 0.1, rng=jax.random.key(1))
+    assert float(loss_scale.scale[...]) == 2.0**19 and int(opt.step[...]) == 1
+    for after, before in zip(
+        jax.tree.leaves(nnx.state(model, nnx.Param)), jax.tree.leaves(params_before)
+    ):
+        np.testing.assert_array_equal(after, before)
+    for after, before in zip(
+        jax.tree.leaves(nnx.state(model, nnx.BatchStat)), jax.tree.leaves(bn_before)
+    ):
+        np.testing.assert_array_equal(after, before)

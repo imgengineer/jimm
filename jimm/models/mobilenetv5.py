@@ -34,8 +34,9 @@ class RmsNorm2d(nnx.Module):
 
     def __call__(self, x):
         acc = jnp.promote_types(x.dtype, jnp.float32)
-        var = jnp.mean(jnp.square(x.astype(acc)), axis=-1, keepdims=True)
-        y = x * jax.lax.rsqrt(var + self.eps).astype(x.dtype)
+        xf = x.astype(acc)
+        var = jnp.mean(jnp.square(xf), axis=-1, keepdims=True)
+        y = (xf * jax.lax.rsqrt(var + self.eps)).astype(x.dtype)
         return y * self.scale[...].astype(x.dtype)
 
 

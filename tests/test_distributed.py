@@ -38,16 +38,16 @@ def test_distributed_checkpoint_and_resume(tmp_path, fsdp):
     )
     processes = []
     try:
-        for rank in range(2):
-            processes.append(
-                subprocess.Popen(
-                    [sys.executable, __file__, str(rank), address, str(tmp_path), str(int(fsdp))],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
+        processes.extend(
+            subprocess.Popen(
+                [sys.executable, __file__, str(rank), address, str(tmp_path), str(int(fsdp))],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
             )
+            for rank in range(2)
+        )
         for process in processes:
             output, _ = process.communicate(timeout=45)
             assert process.returncode == 0, output

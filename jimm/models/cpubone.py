@@ -176,8 +176,10 @@ class CPUBone(ClassifierMixin, nnx.Module):
 
         w0 = width_list[0]
         stem = [ConvLayer(in_chans, w0, 3, 2, act=hswish, rngs=rngs)]
-        for i in range(depth_list[0]):
-            stem.append(ResidualBlock(local(w0, w0, 1, stem_expand_ratio), True, dpr[i], rngs=rngs))
+        stem.extend(
+            ResidualBlock(local(w0, w0, 1, stem_expand_ratio), True, dpr[i], rngs=rngs)
+            for i in range(depth_list[0])
+        )
         self.stem = nnx.List(stem)
         stages, cin, k = [], w0, depth_list[0]
         for s, (width, depth) in enumerate(zip(width_list[1:], depth_list[1:]), start=1):

@@ -3,8 +3,9 @@
 import os
 import shutil
 import tempfile
+import warnings
 
-import cv2  # pyright: ignore[reportMissingImports]
+import cv2
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -12,14 +13,18 @@ import orbax.checkpoint as ocp
 import pytest
 from flax import nnx
 
+import jimm.attention as attention_mod
 from jimm.augment import MixupCutmix
 from jimm.checkpoint import CheckpointManager
 from jimm.data import create_loader
+from jimm.layers import BatchNorm, DropPath
 from jimm.models.nfnet import ScaledStdConv
 from jimm.preprocess import ImagePreprocess, mixup_cutmix, normalize_images, random_erasing
 from jimm.registry import create_model
 from jimm.train import (
+    DynamicLossScale,
     StepMetrics,
+    _forward_with_precision,
     _mean_metrics,
     _validate_batch,
     cross_entropy,
@@ -31,9 +36,15 @@ from jimm.train import (
     make_cached_train_step,
     make_optimizer,
     prefetch_to_device,
+    resolve_amp_dtype,
     train_step,
     train_step_with_metrics,
 )
+
+
+def _leaf_array(value):
+    arr = jnp.asarray(value)
+    return jax.random.key_data(arr) if jnp.issubdtype(arr.dtype, jax.dtypes.prng_key) else arr
 
 
 @pytest.mark.parametrize("amp", [False, True])
@@ -123,10 +134,9 @@ def test_cached_training_matches_public_step_with_shared_rngs(amp, mixing):
         expected_state = jax.tree.leaves(nnx.state((reference, reference_optimizer)))
         assert len(actual_state) == len(expected_state)
         for actual_leaf, expected_leaf in zip(actual_state, expected_state):
-            if jax.dtypes.issubdtype(actual_leaf.dtype, jax.dtypes.prng_key):
-                actual_leaf = jax.random.key_data(actual_leaf)
-                expected_leaf = jax.random.key_data(expected_leaf)
-            np.testing.assert_allclose(actual_leaf, expected_leaf, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(
+                _leaf_array(actual_leaf), _leaf_array(expected_leaf), rtol=1e-6, atol=1e-6
+            )
     assert int(optimizer.step[...]) == 3
     assert model.fc1.dtype is model.fc2.dtype is None
 
@@ -240,7 +250,7 @@ def test_make_optimizer_weight_decay_excludes_1d_params():
 
     def run(weight_decay):
         m = create_model("resnet18", num_classes=5, rngs=nnx.Rngs(0))
-        init = jax.tree.map(lambda p: jnp.array(p), nnx.to_pure_dict(nnx.state(m, nnx.Param)))
+        init = jax.tree.map(jnp.array, nnx.to_pure_dict(nnx.state(m, nnx.Param)))
         opt = make_optimizer(m, lr=1e-3, weight_decay=weight_decay, epochs=1, steps_per_epoch=10)
         # step 0 is a no-op (warmup lr=0); step 1 applies lr=peak
         zero_grad_step(m, opt)
@@ -701,17 +711,14 @@ def _restored_run_state(manager_directory: str, step: int) -> tuple[dict, dict]:
     return item["model"], item["optimizer"]
 
 
-def _assert_state_identical(actual: dict, expected: dict, label: str) -> None:
+def _assert_state_identical(actual, expected, label: str) -> None:
     actual_leaves = jax.tree.leaves(actual)
     expected_leaves = jax.tree.leaves(expected)
     assert len(actual_leaves) == len(expected_leaves), label
     for index, (a, b) in enumerate(zip(actual_leaves, expected_leaves)):
-        a, b = jnp.asarray(a), jnp.asarray(b)
-        if jnp.issubdtype(a.dtype, jax.dtypes.prng_key):
-            a = jax.random.key_data(a)
-        if jnp.issubdtype(b.dtype, jax.dtypes.prng_key):
-            b = jax.random.key_data(b)
-        assert np.array_equal(np.asarray(a), np.asarray(b)), f"{label} (leaf {index})"
+        assert np.array_equal(np.asarray(_leaf_array(a)), np.asarray(_leaf_array(b))), (
+            f"{label} (leaf {index})"
+        )
 
 
 def test_resume_reproduces_uninterrupted_training(temp_dataset, capsys, monkeypatch):
@@ -864,9 +871,6 @@ def test_mean_metrics_accepts_device_counts():
 
 
 def test_batchnorm_amp_eval_preserves_fp32_variance_precision():
-    from jimm.layers import BatchNorm
-    from jimm.train import _forward_with_precision
-
     class Net(nnx.Module):
         def __init__(self):
             self.bn = BatchNorm(4, epsilon=1e-5, rngs=nnx.Rngs(0))
@@ -922,10 +926,6 @@ def test_batchnorm_amp_eval_preserves_fp32_variance_precision():
     ],
 )
 def test_amp_has_no_fp32_conv_or_dot_leaks(name, sz, kwargs, amp_dtype):
-    import warnings
-
-    from jimm.train import _forward_with_precision
-
     model = nnx.eval_shape(lambda: create_model(name, num_classes=5, rngs=nnx.Rngs(0), **kwargs))
     model.eval()
     graphdef, state = nnx.split(model)
@@ -948,9 +948,6 @@ def test_amp_has_no_fp32_conv_or_dot_leaks(name, sz, kwargs, amp_dtype):
 
 
 def test_resolve_amp_dtype_auto_adapts_to_gpu_generation(monkeypatch):
-    import jimm.train as train_mod
-    from jimm.train import resolve_amp_dtype
-
     assert resolve_amp_dtype(False, "auto") is None
     assert resolve_amp_dtype(True, "float16") == jnp.float16
     assert resolve_amp_dtype(True, "bfloat16") == jnp.bfloat16
@@ -958,14 +955,14 @@ def test_resolve_amp_dtype_auto_adapts_to_gpu_generation(monkeypatch):
     assert resolve_amp_dtype("fp16") == jnp.float16
     assert resolve_amp_dtype("bf16") == jnp.bfloat16
 
-    monkeypatch.setattr(train_mod, "gpu_compute_capability", lambda: (7, 5))
+    monkeypatch.setattr(attention_mod, "gpu_compute_capability", lambda: (7, 5))
     assert resolve_amp_dtype(True, "auto") == jnp.float16
     assert resolve_amp_dtype("auto") == jnp.float16
 
-    monkeypatch.setattr(train_mod, "gpu_compute_capability", lambda: (8, 0))
+    monkeypatch.setattr(attention_mod, "gpu_compute_capability", lambda: (8, 0))
     assert resolve_amp_dtype(True, "auto") == jnp.bfloat16
 
-    monkeypatch.setattr(train_mod, "gpu_compute_capability", lambda: None)
+    monkeypatch.setattr(attention_mod, "gpu_compute_capability", lambda: None)
     assert resolve_amp_dtype(True, "auto") == jnp.bfloat16
 
     with pytest.raises(ValueError, match="unsupported AMP dtype"):
@@ -973,8 +970,6 @@ def test_resolve_amp_dtype_auto_adapts_to_gpu_generation(monkeypatch):
 
 
 def test_fp16_dynamic_loss_scale_grows_and_skips_overflows():
-    from jimm.train import DynamicLossScale
-
     class BNNet(nnx.Module):
         def __init__(self):
             rngs = nnx.Rngs(0)
@@ -1013,22 +1008,12 @@ def test_fp16_dynamic_loss_scale_grows_and_skips_overflows():
     step(images, labels, 0.0)
     assert float(loss_scale.scale[...]) == 2.0**19 and int(loss_scale.counter[...]) == 0
     assert int(opt.step[...]) == 2
-    for after, before in zip(
-        jax.tree.leaves(nnx.state(model, nnx.Param)), jax.tree.leaves(params_before)
-    ):
-        np.testing.assert_array_equal(after, before)
-    for after, before in zip(
-        jax.tree.leaves(nnx.state(model, nnx.BatchStat)), jax.tree.leaves(bn_before)
-    ):
-        np.testing.assert_array_equal(after, before)
-    for after, before in zip(jax.tree.leaves(nnx.state(opt)), jax.tree.leaves(opt_before)):
-        np.testing.assert_array_equal(after, before)
+    _assert_state_identical(nnx.state(model, nnx.Param), params_before, "params")
+    _assert_state_identical(nnx.state(model, nnx.BatchStat), bn_before, "batch_stats")
+    _assert_state_identical(nnx.state(opt), opt_before, "optimizer")
 
 
 def test_grad_accum_matches_full_batch_and_supports_fp16_stateful_models():
-    from jimm.layers import DropPath
-    from jimm.train import DynamicLossScale
-
     class SimpleConvNet(nnx.Module):
         def __init__(self):
             rngs = nnx.Rngs(0)
@@ -1091,11 +1076,5 @@ def test_grad_accum_matches_full_batch_and_supports_fp16_stateful_models():
     bn_before = jax.tree.map(np.array, nnx.state(model, nnx.BatchStat))
     step(uint8_micros, micro_labels, 0.1, rng=jax.random.key(1))
     assert float(loss_scale.scale[...]) == 2.0**19 and int(opt.step[...]) == 1
-    for after, before in zip(
-        jax.tree.leaves(nnx.state(model, nnx.Param)), jax.tree.leaves(params_before)
-    ):
-        np.testing.assert_array_equal(after, before)
-    for after, before in zip(
-        jax.tree.leaves(nnx.state(model, nnx.BatchStat)), jax.tree.leaves(bn_before)
-    ):
-        np.testing.assert_array_equal(after, before)
+    _assert_state_identical(nnx.state(model, nnx.Param), params_before, "accum params")
+    _assert_state_identical(nnx.state(model, nnx.BatchStat), bn_before, "accum batch_stats")

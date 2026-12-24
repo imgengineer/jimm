@@ -262,8 +262,9 @@ class SENet(ClassifierMixin, nnx.Module):
             )
         layers = [block(self.inplanes, planes, groups, reduction, stride, downsample, rngs=rngs)]
         self.inplanes = planes * block.expansion
-        for _ in range(1, blocks):
-            layers.append(block(self.inplanes, planes, groups, reduction, rngs=rngs))
+        layers.extend(
+            block(self.inplanes, planes, groups, reduction, rngs=rngs) for _ in range(1, blocks)
+        )
         return nnx.List(layers), self.inplanes
 
     def forward_features(self, x):

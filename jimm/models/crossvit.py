@@ -156,7 +156,8 @@ class MultiScaleBlock(nnx.Module):
     def __call__(self, xs):
         n = len(xs)
         outs_b = []
-        for x, blocks in zip(xs, self.blocks):
+        for branch_x, blocks in zip(xs, self.blocks):
+            x = branch_x
             for blk in blocks:
                 x = blk(x)
             outs_b.append(x)

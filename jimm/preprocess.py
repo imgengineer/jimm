@@ -137,58 +137,20 @@ def mixup_cutmix(images, labels, rng, config: MixupCutmix):
         else jax.random.permutation(perm_key, batch)
     )
 
+    elem = config.mode == "elem"
+    lam_shape = (batch,) if elem else ()
+
     def mixup(_):
-        if config.mode == "elem":
-            lam = jax.random.beta(alpha_key, alpha, alpha, shape=(batch,))
-            image_lam = lam[:, None, None, None]
-            label_lam = lam[:, None]
-        else:
-            lam = jax.random.beta(alpha_key, alpha, alpha)
-            image_lam = lam
-            label_lam = lam
+        lam = jax.random.beta(alpha_key, alpha, alpha, shape=lam_shape)
+        image_lam = lam[:, None, None, None] if elem else lam
+        label_lam = lam[:, None] if elem else lam
         mixed_images = image_lam * images + (1.0 - image_lam) * images[indices]
         mixed_labels = label_lam * mixed_targets + (1.0 - label_lam) * mixed_targets[indices]
         return mixed_images, mixed_labels
 
     def cutmix(_):
         box_keys = jax.random.split(box_key, 4)
-        if config.mode == "elem":
-            lam = jax.random.beta(alpha_key, alpha, alpha, shape=(batch,))
-            if config.cutmix_minmax is None:
-                ratio = jnp.sqrt(jnp.maximum(0.0, 1.0 - lam))
-                box_h = jnp.rint(height * ratio).astype(jnp.int32)
-                box_w = jnp.rint(width * ratio).astype(jnp.int32)
-            else:
-                low, high = config.cutmix_minmax
-                box_h = jnp.rint(
-                    height * jax.random.uniform(box_keys[0], (batch,), minval=low, maxval=high)
-                ).astype(jnp.int32)
-                box_w = jnp.rint(
-                    width * jax.random.uniform(box_keys[1], (batch,), minval=low, maxval=high)
-                ).astype(jnp.int32)
-            center_y = jax.random.randint(box_keys[2], (batch,), 0, height)
-            center_x = jax.random.randint(box_keys[3], (batch,), 0, width)
-            top = jnp.maximum(0, center_y - box_h // 2)
-            left = jnp.maximum(0, center_x - box_w // 2)
-            bottom = jnp.minimum(height, center_y + box_h // 2)
-            right = jnp.minimum(width, center_x + box_w // 2)
-            yy = jnp.arange(height)[None, :, None]
-            xx = jnp.arange(width)[None, None, :]
-            mask = (
-                (yy >= top[:, None, None])
-                & (yy < bottom[:, None, None])
-                & (xx >= left[:, None, None])
-                & (xx < right[:, None, None])
-            )
-            actual_lam = 1.0 - (bottom - top) * (right - left) / (height * width)
-            mixed_images = jnp.where(mask[..., None], images[indices], images)
-            mixed_labels = (
-                actual_lam[:, None] * mixed_targets
-                + (1.0 - actual_lam[:, None]) * mixed_targets[indices]
-            )
-            return mixed_images, mixed_labels
-
-        lam = jax.random.beta(alpha_key, alpha, alpha)
+        lam = jax.random.beta(alpha_key, alpha, alpha, shape=lam_shape)
         if config.cutmix_minmax is None:
             ratio = jnp.sqrt(jnp.maximum(0.0, 1.0 - lam))
             box_h = jnp.rint(height * ratio).astype(jnp.int32)
@@ -196,23 +158,33 @@ def mixup_cutmix(images, labels, rng, config: MixupCutmix):
         else:
             low, high = config.cutmix_minmax
             box_h = jnp.rint(
-                height * jax.random.uniform(box_keys[0], minval=low, maxval=high)
+                height * jax.random.uniform(box_keys[0], lam_shape, minval=low, maxval=high)
             ).astype(jnp.int32)
             box_w = jnp.rint(
-                width * jax.random.uniform(box_keys[1], minval=low, maxval=high)
+                width * jax.random.uniform(box_keys[1], lam_shape, minval=low, maxval=high)
             ).astype(jnp.int32)
-        center_y = jax.random.randint(box_keys[2], (), 0, height)
-        center_x = jax.random.randint(box_keys[3], (), 0, width)
+        center_y = jax.random.randint(box_keys[2], lam_shape, 0, height)
+        center_x = jax.random.randint(box_keys[3], lam_shape, 0, width)
         top = jnp.maximum(0, center_y - box_h // 2)
         left = jnp.maximum(0, center_x - box_w // 2)
         bottom = jnp.minimum(height, center_y + box_h // 2)
         right = jnp.minimum(width, center_x + box_w // 2)
+        actual_lam = 1.0 - (bottom - top) * (right - left) / (height * width)
         yy = jnp.arange(height)[:, None]
         xx = jnp.arange(width)[None, :]
-        mask = (yy >= top) & (yy < bottom) & (xx >= left) & (xx < right)
-        actual_lam = 1.0 - (bottom - top) * (right - left) / (height * width)
-        mixed_images = jnp.where(mask[None, ..., None], images[indices], images)
-        mixed_labels = actual_lam * mixed_targets + (1.0 - actual_lam) * mixed_targets[indices]
+        if elem:
+            mask = (
+                (yy[None] >= top[:, None, None])
+                & (yy[None] < bottom[:, None, None])
+                & (xx[None] >= left[:, None, None])
+                & (xx[None] < right[:, None, None])
+            )[..., None]
+            label_lam = actual_lam[:, None]
+        else:
+            mask = ((yy >= top) & (yy < bottom) & (xx >= left) & (xx < right))[None, ..., None]
+            label_lam = actual_lam
+        mixed_images = jnp.where(mask, images[indices], images)
+        mixed_labels = label_lam * mixed_targets + (1.0 - label_lam) * mixed_targets[indices]
         return mixed_images, mixed_labels
 
     def identity(_):

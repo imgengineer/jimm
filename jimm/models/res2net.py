@@ -8,8 +8,8 @@ average-pool shortcuts.
 
 import math
 
-import jax.numpy as jnp  # pyright: ignore[reportMissingImports]
-from flax import nnx  # pyright: ignore[reportMissingImports]
+import jax.numpy as jnp
+from flax import nnx
 
 from ..layers import BatchNorm, DropPath
 from ..registry import _cfg, register_model

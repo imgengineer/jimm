@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 
-from jimm import is_model, list_models
+from jimm.scripts_common import print_result, resolve_model_list
 
 
 def _parse_args(argv=None):
@@ -37,25 +37,6 @@ def _parse_args(argv=None):
     parser.add_argument("script", help="script to launch for each model")
     parser.add_argument("script_args", nargs=argparse.REMAINDER)
     return parser.parse_args(argv)
-
-
-def _model_names(args):
-    if args.pretrained:
-        raise SystemExit("jimm registers no pretrained weights; drop --pretrained")
-    if args.model_list in ("all", "all_in1k", "all_res"):
-        return list_models()
-    if os.path.isfile(args.model_list):
-        with open(args.model_list) as file:
-            names = [line.strip() for line in file if line.strip()]
-        if not names:
-            raise SystemExit(f"model list is empty: {args.model_list}")
-        return names
-    if is_model(args.model_list):
-        return [args.model_list]
-    names = list_models(args.model_list)
-    if not names:
-        raise SystemExit(f"no models match {args.model_list!r}")
-    return names
 
 
 def _command(args, model):
@@ -91,7 +72,9 @@ def _write_csv(path, rows):
 
 def main(argv=None):
     args = _parse_args(argv)
-    names = _model_names(args)
+    if args.pretrained:
+        raise SystemExit("jimm registers no pretrained weights; drop --pretrained")
+    names = resolve_model_list(args.model_list, all_aliases=("all", "all_in1k", "all_res"))
     default_key = "infer_samples_per_sec" if "benchmark" in args.script else "top1"
     sort_key = args.sort_key or default_key
     results, errors = [], []
@@ -116,7 +99,7 @@ def main(argv=None):
         print(f"Wrote {args.results_file}")
     if errors:
         print(f"{len(errors)} models failed")
-    print(f"--result\n{json.dumps(results, indent=4)}")
+    print_result(results)
     return results
 
 

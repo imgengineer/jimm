@@ -40,10 +40,7 @@ def check_gradient_presence(names):
         model = jimm.create_model(name, num_classes=5, rngs=nnx.Rngs(SEED))
         model.train()
         grads = _grad_tree(model)
-        state = nnx.state(grads)
-        leaves = jax.tree.leaves(
-            jax.tree.map(lambda v: getattr(v, "value", v), state.to_pure_dict())
-        )
+        leaves = jax.tree.leaves(nnx.to_pure_dict(nnx.state(grads)))
         n_zero = sum(1 for g in leaves if float(jnp.abs(g).sum()) == 0.0)
         n_bad = sum(1 for g in leaves if not bool(jnp.isfinite(g).all()))
         assert n_bad == 0, f"{name}: {n_bad} non-finite gradients"
@@ -60,12 +57,11 @@ def check_layer_grad_flow():
         model = jimm.create_model(name, num_classes=5, rngs=nnx.Rngs(SEED))
         model.train()
         grads = _grad_tree(model)
-        pure = nnx.state(grads).to_pure_dict()
-        flat = jax.tree_util.tree_flatten_with_path(pure)[0]
+        flat = jax.tree_util.tree_flatten_with_path(nnx.to_pure_dict(nnx.state(grads)))[0]
         groups = {"first": 0.0, "middle": 0.0, "last": 0.0}
         n = len(flat)
         for i, (_path, val) in enumerate(flat):
-            g = float(jnp.linalg.norm(getattr(val, "value", val)))
+            g = float(jnp.linalg.norm(val))
             grp = "first" if i < n / 3 else ("middle" if i < 2 * n / 3 else "last")
             groups[grp] += g
         assert all(v > 0 for v in groups.values()), f"{name}: dead layer group {groups}"
@@ -93,7 +89,7 @@ def check_finite_difference():
         return cross_entropy(model(x), y)
 
     grads = nnx.grad(loss_fn)(model)
-    gpure = nnx.state(grads).to_pure_dict()
+    gpure = nnx.to_pure_dict(nnx.state(grads))
 
     # pick a few scalar positions in different layers
     targets = [
@@ -113,7 +109,7 @@ def check_finite_difference():
             d = d[k]
         d[keys[-1]] = v
 
-    mpure = nnx.state(model).to_pure_dict()
+    mpure = nnx.to_pure_dict(nnx.state(model))
     for keys in targets:
         *path, idx = keys
         w = np.array(get(mpure, path))
@@ -152,9 +148,9 @@ def check_loss_decreases():
         opt = make_optimizer(
             model, lr=5e-4, weight_decay=0.0, epochs=10, steps_per_epoch=10, clip_grad=1.0
         )
-        rng = np.random.RandomState(SEED)
-        images = jnp.array(rng.randn(8, 224, 224, 3), jnp.float32)
-        labels = jnp.array(rng.randint(0, 5, 8), jnp.int32)
+        rng = np.random.default_rng(SEED)
+        images = jnp.array(rng.standard_normal((8, 224, 224, 3)), jnp.float32)
+        labels = jnp.array(rng.integers(0, 5, 8), jnp.int32)
         losses = [float(train_step(model, opt, images, labels, 0.0)[0]) for _ in range(25)]
         assert losses[-1] < losses[0], (
             f"{name}: loss did not decrease {losses[0]:.3f} -> {losses[-1]:.3f}"

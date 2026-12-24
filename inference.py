@@ -17,6 +17,7 @@ import jax
 import numpy as np
 from flax import nnx
 
+from jimm.amp import forward_with_precision
 from jimm.preprocess import preprocess_images
 from jimm.scripts_common import (
     add_data_args,
@@ -36,7 +37,6 @@ from jimm.scripts_common import (
     setup_logging,
     write_results_file,
 )
-from jimm.train import _forward_with_precision
 
 
 @nnx.jit(
@@ -44,7 +44,7 @@ from jimm.train import _forward_with_precision
 )
 def _predict(model, images, amp=False, topk=1, output_type="prob", preprocess=None):
     images = preprocess_images(images, preprocess, None, training=False)
-    logits = _forward_with_precision(model, images, amp)
+    logits = forward_with_precision(model, images, amp)
     scores = jax.nn.softmax(logits, axis=-1) if output_type == "prob" else logits
     return jax.lax.top_k(scores, topk)
 
@@ -103,6 +103,12 @@ def main(argv=None):
     class_names = {index: name for name, index in dataset.class_to_idx.items()}
     host_scores, host_indices = [], []
     pending = None
+
+    def _flush(batch):
+        batch_scores, batch_indices = jax.device_get(batch)
+        host_scores.append(np.asarray(batch_scores))
+        host_indices.append(np.asarray(batch_indices))
+
     try:
         predict = nnx.cached_partial(_predict, model, graph=True, graph_updates=True)
         for batch_index, (images, _) in enumerate(prefetch_batches(loader, args.prefetch)):
@@ -112,16 +118,12 @@ def main(argv=None):
             # Transfer the previous batch while the current batch executes asynchronously,
             # keeping device memory O(1) instead of holding all dataset outputs in VRAM.
             if pending is not None:
-                batch_scores, batch_indices = jax.device_get(pending)
-                host_scores.append(np.asarray(batch_scores))
-                host_indices.append(np.asarray(batch_indices))
+                _flush(pending)
             pending = next_pending
             if args.log_freq > 0 and (batch_index + 1) % args.log_freq == 0:
                 logger.info("Predict: [%d/%d]", batch_index + 1, len(loader))
         if pending is not None:
-            batch_scores, batch_indices = jax.device_get(pending)
-            host_scores.append(np.asarray(batch_scores))
-            host_indices.append(np.asarray(batch_indices))
+            _flush(pending)
     finally:
         loader.close()
 

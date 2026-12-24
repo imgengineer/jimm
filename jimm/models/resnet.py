@@ -13,7 +13,7 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import nnx  # pyright: ignore[reportMissingImports]
+from flax import nnx
 
 from ..layers import BatchNorm, ClassifierMixin, DropPath, SqueezeExcite, make_divisible
 from ..registry import _cfg, register_model
@@ -77,7 +77,7 @@ class EcaModule(nnx.Module):
     """Efficient channel attention: a 1D conv across pooled channels (timm EcaModule)."""
 
     def __init__(self, chs, gamma=2, beta=1, *, rngs):
-        t = int(abs(math.log(chs, 2) + beta) / gamma)
+        t = int(abs(math.log2(chs) + beta) / gamma)
         k = max(t if t % 2 else t + 1, 3)
         self.conv = nnx.Conv(1, 1, (k,), padding=(((k - 1) // 2,) * 2,), use_bias=False, rngs=rngs)
 

@@ -1,9 +1,9 @@
 """Optimizer factory and weight-decay parameter grouping (mirrors timm.optim)."""
 
-import jax  # pyright: ignore[reportMissingImports]
+import jax
 import numpy as np
-import optax  # pyright: ignore[reportMissingImports]
-from flax import nnx  # pyright: ignore[reportMissingImports]
+import optax
+from flax import nnx
 
 __all__ = ["create_optimizer", "make_optimizer"]
 

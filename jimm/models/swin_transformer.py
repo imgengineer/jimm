@@ -1,8 +1,8 @@
 """Swin Transformer in flax nnx, NHWC. Mirrors timm.models.swin_transformer."""
 
-import jax.numpy as jnp  # pyright: ignore[reportMissingImports]
-from einops import rearrange  # pyright: ignore[reportMissingImports]
-from flax import nnx  # pyright: ignore[reportMissingImports]
+import jax.numpy as jnp
+from einops import rearrange
+from flax import nnx
 
 from ..attention import dot_product_attention
 from ..layers import ClassifierMixin, DropPath, Mlp

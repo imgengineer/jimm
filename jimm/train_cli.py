@@ -28,11 +28,7 @@ class ParseKwargs(argparse.Action):
         setattr(namespace, self.dest, kwargs)
 
 
-def parse_args(argv=None):
-    """Parse training options, applying a ``-c/--config`` YAML file first."""
-    config_parser = argparse.ArgumentParser(add_help=False)
-    config_parser.add_argument("-c", "--config", default="", help="YAML configuration file")
-    config, remaining = config_parser.parse_known_args(argv)
+def _build_parser(config_parser):
     p = argparse.ArgumentParser(
         prog="jimm.train",
         description="JAX image classification training with Flax NNX and Grain",
@@ -209,92 +205,94 @@ def parse_args(argv=None):
         default=None,
         help="rank/id of current node (0..num_processes-1)",
     )
-    if config.config:
+    return p
+
+
+def _coerce_config_value(action, raw_value):
+    if raw_value is None:
+        if action.default is not None:
+            raise ValueError("must not be null")
+        return None
+    if action.dest == "model_kwargs":
+        if not isinstance(raw_value, dict) or not all(isinstance(name, str) for name in raw_value):
+            raise ValueError("must be a mapping")
+        return raw_value
+    if isinstance(action, (argparse.BooleanOptionalAction, argparse._StoreTrueAction)):
+        if not isinstance(raw_value, bool):
+            raise ValueError("must be a boolean")
+        return raw_value
+    if action.dest == "resume":
+        if not isinstance(raw_value, (bool, str)):
+            raise ValueError("must be a boolean or checkpoint directory")
+        return raw_value
+
+    multiple = isinstance(action.nargs, int) or action.nargs in ("+", "*")
+    values = raw_value if multiple else [raw_value]
+    if not isinstance(values, (list, tuple)) or (
+        isinstance(action.nargs, int) and len(values) != action.nargs
+    ):
+        raise ValueError(f"must contain {action.nargs} values")
+    if action.type is not None:
+        if any(
+            isinstance(item, bool)
+            or (action.type is int and isinstance(item, float) and not item.is_integer())
+            for item in values
+        ):
+            raise ValueError("has an invalid numeric value")
+        values = [action.type(item) for item in values]
+    elif any(not isinstance(item, str) for item in values):
+        raise ValueError("must be a string")
+    if action.choices is not None and any(item not in action.choices for item in values):
+        raise ValueError(f"must be one of {action.choices}")
+    return values if multiple else values[0]
+
+
+def _load_config(parser, path):
+    try:
+        with open(path) as file:
+            defaults = yaml.safe_load(file)
+    except (OSError, yaml.YAMLError) as error:
+        parser.error(f"unable to load config: {error}")
+    if defaults is None:
+        return {}
+    if not isinstance(defaults, dict):
+        parser.error("config must contain a mapping of argument names to values")
+
+    actions = {action.dest: action for action in parser._actions}
+    actions.update(
+        {
+            option.lstrip("-").replace("-", "_"): action
+            for action in parser._actions
+            for option in action.option_strings
+            if not (
+                isinstance(action, argparse.BooleanOptionalAction) and option.startswith("--no-")
+            )
+        }
+    )
+    converted = {}
+    for key, raw_value in defaults.items():
+        action = actions.get(key.replace("-", "_")) if isinstance(key, str) else None
+        if action is None or action.dest in ("help", "config"):
+            parser.error(f"unknown config argument: {key}")
+        if action.dest in converted:
+            parser.error(f"duplicate config argument: {key}")
         try:
-            with open(config.config) as file:
-                defaults = yaml.safe_load(file)
-        except (OSError, yaml.YAMLError) as error:
-            p.error(f"unable to load config: {error}")
-        if defaults is None:
-            defaults = {}
-        if not isinstance(defaults, dict):
-            p.error("config must contain a mapping of argument names to values")
-        actions = {action.dest: action for action in p._actions}
-        actions.update(
-            {
-                option.lstrip("-").replace("-", "_"): action
-                for action in p._actions
-                for option in action.option_strings
-                if not (
-                    isinstance(action, argparse.BooleanOptionalAction)
-                    and option.startswith("--no-")
-                )
-            }
-        )
-        converted = {}
-        for key, value in defaults.items():
-            action = actions.get(key.replace("-", "_")) if isinstance(key, str) else None
-            if action is None or action.dest in ("help", "config"):
-                p.error(f"unknown config argument: {key}")
-            if action.dest in converted:
-                p.error(f"duplicate config argument: {key}")
-            try:
-                if value is None and action.default is not None:
-                    raise ValueError("must not be null")
-                if action.dest == "model_kwargs":
-                    if not isinstance(value, dict) or not all(
-                        isinstance(name, str) for name in value
-                    ):
-                        raise ValueError("must be a mapping")
-                elif isinstance(
-                    action, (argparse.BooleanOptionalAction, argparse._StoreTrueAction)
-                ):
-                    if not isinstance(value, bool):
-                        raise ValueError("must be a boolean")
-                elif action.dest == "resume":
-                    if not isinstance(value, (bool, str)):
-                        raise ValueError("must be a boolean or checkpoint directory")
-                elif value is not None:
-                    multiple = isinstance(action.nargs, int) or action.nargs in ("+", "*")
-                    values = value if multiple else [value]
-                    if not isinstance(values, (list, tuple)) or (
-                        isinstance(action.nargs, int) and len(values) != action.nargs
-                    ):
-                        raise ValueError(f"must contain {action.nargs} values")
-                    if action.type is not None:
-                        if any(
-                            isinstance(item, bool)
-                            or (
-                                action.type is int
-                                and isinstance(item, float)
-                                and not item.is_integer()
-                            )
-                            for item in values
-                        ):
-                            raise ValueError("has an invalid numeric value")
-                        values = [action.type(item) for item in values]
-                    elif any(not isinstance(item, str) for item in values):
-                        raise ValueError("must be a string")
-                    if action.choices is not None and any(
-                        item not in action.choices for item in values
-                    ):
-                        raise ValueError(f"must be one of {action.choices}")
-                    value = values if multiple else values[0]
-            except (TypeError, ValueError, OverflowError) as error:
-                p.error(f"invalid config argument {key}: {error}")
-            converted[action.dest] = value
-        p.set_defaults(**converted)
-    p.set_defaults(config=config.config)
-    args = p.parse_args(remaining)
+            converted[action.dest] = _coerce_config_value(action, raw_value)
+        except (TypeError, ValueError, OverflowError) as error:
+            parser.error(f"invalid config argument {key}: {error}")
+    return converted
+
+
+def _validate_args(parser, args):
     args.data_dir = args.data_dir or args.data
     if not args.data_dir:
-        p.error("a dataset root is required: --data-dir DIR or positional DIR")
+        parser.error("a dataset root is required: --data-dir DIR or positional DIR")
     if isinstance(args.resume, str) and args.resume and not os.path.isdir(args.resume):
-        p.error(f"resume directory does not exist: {args.resume}")
+        parser.error(f"resume directory does not exist: {args.resume}")
     if args.input_size is not None:
         channels, height, width = args.input_size
         if channels != 3 or height != width or height <= 0:
-            p.error("--input-size must specify square RGB input: 3 H H")
+            parser.error("--input-size must specify square RGB input: 3 H H")
         args.img_size = height
     if args.validation_batch_size is None:
         args.validation_batch_size = args.batch_size
@@ -311,15 +309,13 @@ def parse_args(argv=None):
         "recount",
     ):
         if getattr(args, name) <= 0:
-            p.error(f"--{name.replace('_', '-')} must be positive")
-    if args.workers < 0:
-        p.error("--workers must be non-negative")
-    if args.seed < 0:
-        p.error("--seed must be non-negative")
-    if args.steps_per_epoch is not None and args.steps_per_epoch <= 0:
-        p.error("--steps-per-epoch must be positive")
-    if args.max_to_keep is not None and args.max_to_keep <= 0:
-        p.error("--max-to-keep must be positive")
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    for name in ("workers", "seed"):
+        if getattr(args, name) < 0:
+            parser.error(f"--{name} must be non-negative")
+    for name in ("steps_per_epoch", "max_to_keep"):
+        if (val := getattr(args, name)) is not None and val <= 0:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
     for name in (
         "lr",
         "weight_decay",
@@ -331,7 +327,7 @@ def parse_args(argv=None):
     ):
         value = getattr(args, name)
         if not np.isfinite(value) or value < 0:
-            p.error(f"--{name.replace('_', '-')} must be finite and non-negative")
+            parser.error(f"--{name.replace('_', '-')} must be finite and non-negative")
     for name in (
         "smoothing",
         "hflip",
@@ -345,58 +341,72 @@ def parse_args(argv=None):
     ):
         value = getattr(args, name)
         if not np.isfinite(value) or not 0 <= value <= 1:
-            p.error(f"--{name.replace('_', '-')} must be between 0 and 1")
+            parser.error(f"--{name.replace('_', '-')} must be between 0 and 1")
     if not np.isfinite(args.drop_path) or not 0 <= args.drop_path < 1:
-        p.error("--drop-path must be between 0 (inclusive) and 1 (exclusive)")
+        parser.error("--drop-path must be between 0 (inclusive) and 1 (exclusive)")
     if args.color_jitter_prob is not None and (
         not np.isfinite(args.color_jitter_prob) or not 0 <= args.color_jitter_prob <= 1
     ):
-        p.error("--color-jitter-prob must be between 0 and 1")
+        parser.error("--color-jitter-prob must be between 0 and 1")
     if not np.isfinite(args.crop_pct) or not 0 < args.crop_pct <= 1:
-        p.error("--crop-pct must be between 0 (exclusive) and 1 (inclusive)")
+        parser.error("--crop-pct must be between 0 (exclusive) and 1 (inclusive)")
     for name in ("scale", "ratio"):
         low, high = getattr(args, name)
         if not np.all(np.isfinite((low, high))) or not 0 < low <= high:
-            p.error(f"--{name} must contain two ordered positive values")
+            parser.error(f"--{name} must contain two ordered positive values")
     if args.cutmix_minmax is not None:
         low, high = args.cutmix_minmax
         if not np.all(np.isfinite((low, high))) or not 0 <= low <= high <= 1:
-            p.error("--cutmix-minmax must satisfy 0 <= min <= max <= 1")
+            parser.error("--cutmix-minmax must satisfy 0 <= min <= max <= 1")
     if (
         not np.all(np.isfinite(args.mean))
         or not np.all(np.isfinite(args.std))
         or np.any(np.asarray(args.std) <= 0)
     ):
-        p.error("--mean and --std must be finite; std must be positive")
+        parser.error("--mean and --std must be finite; std must be positive")
     if (
         not np.isfinite(args.opt_eps)
         or args.opt_eps <= 0
         or not np.all(np.isfinite(args.opt_betas))
         or not all(0 <= value < 1 for value in args.opt_betas)
     ):
-        p.error("--opt-eps must be positive and --opt-betas must be between 0 and 1 (exclusive)")
+        parser.error(
+            "--opt-eps must be positive and --opt-betas must be between 0 and 1 (exclusive)"
+        )
     if args.warmup_epochs is not None and args.warmup_epochs < 0:
-        p.error("--warmup-epochs must be non-negative")
+        parser.error("--warmup-epochs must be non-negative")
     if args.min_lr is not None and (
         not np.isfinite(args.min_lr) or not 0 <= args.min_lr <= args.lr
     ):
-        p.error("--min-lr must be finite and satisfy 0 <= min-lr <= lr")
+        parser.error("--min-lr must be finite and satisfy 0 <= min-lr <= lr")
     reserved = {"rngs", "num_classes", "drop_path_rate", "drop_rate", "global_pool"}.intersection(
         args.model_kwargs
     )
     if reserved:
-        p.error(f"use dedicated CLI options for these model kwargs: {sorted(reserved)}")
+        parser.error(f"use dedicated CLI options for these model kwargs: {sorted(reserved)}")
     if (args.profile_step is None) != (args.profile_dir is None):
-        p.error("--profile-step and --profile-dir must be used together")
+        parser.error("--profile-step and --profile-dir must be used together")
     if args.profile_step is not None and args.profile_step < 0:
-        p.error("--profile-step must be non-negative")
+        parser.error("--profile-step must be non-negative")
     dist_options = (args.dist_coordinator_address, args.dist_num_processes, args.dist_process_id)
     if any(value is not None for value in dist_options) and not all(
         value is not None for value in dist_options
     ):
-        p.error("all three --dist-* options must be used together")
+        parser.error("all three --dist-* options must be used together")
     if args.dist_num_processes is not None and (
         args.dist_num_processes <= 0 or not 0 <= args.dist_process_id < args.dist_num_processes
     ):
-        p.error("distributed process count/id must satisfy 0 <= id < count")
+        parser.error("distributed process count/id must satisfy 0 <= id < count")
     return args
+
+
+def parse_args(argv=None):
+    """Parse training options, applying a ``-c/--config`` YAML file first."""
+    config_parser = argparse.ArgumentParser(add_help=False)
+    config_parser.add_argument("-c", "--config", default="", help="YAML configuration file")
+    config, remaining = config_parser.parse_known_args(argv)
+    parser = _build_parser(config_parser)
+    if config.config:
+        parser.set_defaults(**_load_config(parser, config.config))
+    parser.set_defaults(config=config.config)
+    return _validate_args(parser, parser.parse_args(remaining))

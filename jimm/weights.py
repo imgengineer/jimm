@@ -16,44 +16,67 @@ from flax import nnx
 __all__ = ["load_pretrained", "load_state_dict"]
 
 
+_KEY_REPLACEMENTS = (
+    # ResNet / ConvNeXt stage mapping
+    ("layer1.", "stages.0."),
+    ("layer2.", "stages.1."),
+    ("layer3.", "stages.2."),
+    ("layer4.", "stages.3."),
+    # Shortcuts / downsamples
+    ("downsample.0.", "shortcut.conv."),
+    ("downsample.1.", "shortcut.bn."),
+    ("downsample.", "shortcut."),
+    # Batch norm running stats
+    ("running_mean", "mean"),
+    ("running_var", "var"),
+    # ViT / Transformer layers
+    ("transformer.layers.", "blocks."),
+    ("layers.", "blocks."),
+)
+_KERNEL_HINTS = ("conv", "fc", "head", "qkv", "proj", "stem", "mlp")
+_SCALE_HINTS = ("bn", "norm")
+
+
 def _convert_key(k: str) -> list[str]:
     """Map a PyTorch state_dict parameter key to Flax NNX path parts."""
-    # ResNet / ConvNeXt stage mapping
-    k = k.replace("layer1.", "stages.0.")
-    k = k.replace("layer2.", "stages.1.")
-    k = k.replace("layer3.", "stages.2.")
-    k = k.replace("layer4.", "stages.3.")
-    # Shortcuts / downsamples
-    k = k.replace("downsample.0.", "shortcut.conv.")
-    k = k.replace("downsample.1.", "shortcut.bn.")
-    k = k.replace("downsample.", "shortcut.")
-    # Batch norm running stats
-    k = k.replace("running_mean", "mean")
-    k = k.replace("running_var", "var")
-    # ViT / Transformer layers
-    k = k.replace("transformer.layers.", "blocks.")
-    k = k.replace("layers.", "blocks.")
-    # Parameter names
+    for old, new in _KEY_REPLACEMENTS:
+        k = k.replace(old, new)
     parts = k.split(".")
-    # Map final weight -> kernel / scale
     if parts[-1] == "weight":
-        if any(w in k for w in ["conv", "fc", "head", "qkv", "proj", "stem", "mlp"]):
+        if any(hint in k for hint in _KERNEL_HINTS):
             parts[-1] = "kernel"
-        elif any(w in k for w in ["bn", "norm"]):
+        elif any(hint in k for hint in _SCALE_HINTS):
             parts[-1] = "scale"
     return parts
 
 
-def _convert_tensor(k: str, v: np.ndarray | Any) -> np.ndarray:
+def _convert_tensor(k: str, v: np.ndarray | Any, *, target_attr: str | None = None) -> np.ndarray:
     """Convert tensor layout from PyTorch (OIHW / OI) to JAX (HWIO / IO)."""
     a = np.asarray(v)
     # 4D Conv: PyTorch (O, I, H, W) -> JAX (H, W, I, O)
     if a.ndim == 4:
         return a.transpose(2, 3, 1, 0)
     # 2D Linear: PyTorch (O, I) -> JAX (I, O)
-    if a.ndim == 2 and _convert_key(k)[-1] == "kernel":
+    attr = target_attr if target_attr is not None else _convert_key(k)[-1]
+    if a.ndim == 2 and attr == "kernel":
         return a.T
     return a
+
+
+def _resolve_variable(model: nnx.Module, parts: list[str]) -> nnx.Variable | None:
+    curr: Any = model
+    for part in parts[:-1]:
+        if part.isdigit():
+            idx = int(part)
+            if not isinstance(curr, (list, nnx.List)) or idx >= len(curr):
+                return None
+            curr = curr[idx]
+        elif hasattr(curr, part):
+            curr = getattr(curr, part)
+        else:
+            return None
+    node = getattr(curr, parts[-1], None)
+    return node if isinstance(node, nnx.Variable) else None
 
 
 def load_state_dict(
@@ -77,47 +100,18 @@ def load_state_dict(
 
     for k, v in state_dict.items():
         parts = _convert_key(k)
-        converted_v = _convert_tensor(k, v)
-
-        # Traverse to target attribute in model graph
-        curr: Any = model
-        failed = False
-        for p in parts[:-1]:
-            if p.isdigit():
-                idx = int(p)
-                if isinstance(curr, (list, nnx.List)) and idx < len(curr):
-                    curr = curr[idx]
-                else:
-                    failed = True
-                    break
-            else:
-                if hasattr(curr, p):
-                    curr = getattr(curr, p)
-                else:
-                    failed = True
-                    break
-        if failed:
+        node = _resolve_variable(model, parts)
+        if node is None:
             missing.append(k)
             continue
 
-        attr = parts[-1]
-        if hasattr(curr, attr):
-            node = getattr(curr, attr)
-            if isinstance(node, nnx.Variable):
-                target = node.get_value()
-                value = jnp.asarray(converted_v, dtype=getattr(target, "dtype", None))
-                if (
-                    value.ndim == 4
-                    and value.shape[:2] == (1, 1)
-                    and getattr(target, "ndim", 0) == 2
-                ):
-                    value = value[0, 0]  # a 1x1 conv kernel loaded into a Linear (SE, LeViT conv)
-                if not hasattr(target, "shape") or target.shape == value.shape:
-                    updates.append((k, node, value))
-                else:
-                    missing.append(k)
-            else:
-                missing.append(k)
+        converted_v = _convert_tensor(k, v, target_attr=parts[-1])
+        target = node.get_value()
+        value = jnp.asarray(converted_v, dtype=getattr(target, "dtype", None))
+        if value.ndim == 4 and value.shape[:2] == (1, 1) and getattr(target, "ndim", 0) == 2:
+            value = value[0, 0]  # a 1x1 conv kernel loaded into a Linear (SE, LeViT conv)
+        if not hasattr(target, "shape") or target.shape == value.shape:
+            updates.append((k, node, value))
         else:
             missing.append(k)
 

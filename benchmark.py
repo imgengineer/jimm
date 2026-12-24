@@ -10,15 +10,14 @@ Example:
 
 import argparse
 import gc
-import os
 import time
 
 import jax
 import jax.numpy as jnp
 from flax import nnx
 
+from jimm.amp import DynamicLossScale, forward_with_precision
 from jimm.optim import make_optimizer
-from jimm.registry import list_models
 from jimm.scripts_common import (
     add_model_args,
     add_preprocess_args,
@@ -30,15 +29,16 @@ from jimm.scripts_common import (
     print_result,
     resolve_amp_dtype,
     resolve_data_config,
+    resolve_model_list,
     setup_logging,
     write_results_file,
 )
-from jimm.train import DynamicLossScale, _forward_with_precision, make_cached_train_step
+from jimm.train import make_cached_train_step
 
 
 @nnx.jit(static_argnames=("amp",), graph=True, graph_updates=True)
 def _infer(model, images, amp=False):
-    return _forward_with_precision(model, images, amp)
+    return forward_with_precision(model, images, amp)
 
 
 def _parse_args(argv=None):
@@ -58,45 +58,30 @@ def _parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def _resolve_models(args):
-    if not args.model_list:
-        return [args.model]
-    if args.model_list == "all":
-        return list_models()
-    if os.path.isfile(args.model_list):
-        with open(args.model_list) as file:
-            names = [line.strip() for line in file if line.strip()]
-        if not names:
-            raise SystemExit(f"model list is empty: {args.model_list}")
-        return names
-    names = list_models(args.model_list)
-    if not names:
-        raise SystemExit(f"no models match {args.model_list!r}")
-    return names
-
-
-def _samples_per_sec(iterations, batch_size, elapsed):
-    return iterations * batch_size / max(elapsed, 1e-9)
-
-
-def _block(result):
+def _time_step(fn, batch_size, warm_iter, bench_iter):
+    result = None
+    for _ in range(warm_iter):
+        result = fn()
     if result is not None:
         jax.block_until_ready(result)
+    start = time.perf_counter()
+    for _ in range(bench_iter):
+        result = fn()
+    if result is not None:
+        jax.block_until_ready(result)
+    elapsed = time.perf_counter() - start
+    return bench_iter * batch_size / max(elapsed, 1e-9)
 
 
 def _bench_infer(model, images, args, amp_dtype):
     model.eval()
     infer = nnx.cached_partial(_infer, model, graph=True, graph_updates=True)
-    result = None
-    for _ in range(args.num_warm_iter):
-        result = infer(images, amp=amp_dtype)
-    _block(result)
-    start = time.perf_counter()
-    for _ in range(args.num_bench_iter):
-        result = infer(images, amp=amp_dtype)
-    _block(result)
-    elapsed = time.perf_counter() - start
-    return _samples_per_sec(args.num_bench_iter, images.shape[0], elapsed)
+    return _time_step(
+        lambda: infer(images, amp=amp_dtype),
+        images.shape[0],
+        args.num_warm_iter,
+        args.num_bench_iter,
+    )
 
 
 def _bench_train(model, images, labels, args, amp_dtype):
@@ -104,16 +89,12 @@ def _bench_train(model, images, labels, args, amp_dtype):
     optimizer = make_optimizer(model, 1e-3, 0.01, 1, 1)
     loss_scale = DynamicLossScale() if amp_dtype == jnp.float16 else None
     step = make_cached_train_step(model, optimizer, amp=amp_dtype, loss_scale=loss_scale)
-    result = None
-    for _ in range(args.num_warm_iter):
-        result = step(images, labels, 0.0)
-    _block(result)
-    start = time.perf_counter()
-    for _ in range(args.num_bench_iter):
-        result = step(images, labels, 0.0)
-    _block(result)
-    elapsed = time.perf_counter() - start
-    return _samples_per_sec(args.num_bench_iter, images.shape[0], elapsed)
+    return _time_step(
+        lambda: step(images, labels, 0.0),
+        images.shape[0],
+        args.num_warm_iter,
+        args.num_bench_iter,
+    )
 
 
 def _bench_one(name, args, amp_dtype):
@@ -159,7 +140,7 @@ def main(argv=None):
         raise SystemExit("--checkpoint can only be used with a single --model")
 
     amp_dtype = resolve_amp_dtype(args.amp, args.amp_dtype)
-    models = _resolve_models(args)
+    models = resolve_model_list(args.model_list) if args.model_list else [args.model]
     results = []
     for index, name in enumerate(models):
         try:

@@ -88,7 +88,7 @@ class EcaModule(nnx.Module):
     """Efficient channel attention: a 1D convolution across pooled channels."""
 
     def __init__(self, chs, gamma=2, beta=1, *, rngs):
-        t = int(abs(math.log(chs, 2) + beta) / gamma)
+        t = int(abs(math.log2(chs) + beta) / gamma)
         self.kernel_size = max(t if t % 2 else t + 1, 3)
         self.conv = nnx.Conv(
             1,

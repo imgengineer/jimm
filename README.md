@@ -445,7 +445,7 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-`ruff format` owns layout and `ruff check` owns everything else: the lint profile in `pyproject.toml` adds the W/UP/B/SIM/PIE/RET/RSE/ISC/FLY/RUF rule families to ruff's default E/F/I set, and `ruff check --fix` applies the safe fixes for all of them. The configured exceptions are deliberate and documented there: B905 is off because `zip(..., strict=True)` would change the runtime behaviour of the ported model code, and `jimm/__init__.py` keeps its area-grouped `__all__` behind a `# noqa: RUF022` instead of an alphabetical flat list. The model modules also keep timm's per-family duplication instead of sharing layer helpers.
+`ruff format` owns layout and `ruff check` owns everything else: the lint profile in `pyproject.toml` adds the W/UP/B/C4/SIM/PIE/RET/RSE/ISC/FLY/FURB/PERF401/PLW0108/PLW2901/RUF rules to ruff's default E/F/I set, and `ruff check --fix` applies the safe fixes for all of them. The configured exceptions are deliberate and documented there: B905 is off because `zip(..., strict=True)` would change the runtime behaviour of the ported model code, C408 stays ignored for compact `dict(...)` config mappings, and `jimm/__init__.py` keeps its area-grouped `__all__` behind a `# noqa: RUF022` instead of an alphabetical flat list. The model modules also keep timm's per-family duplication instead of sharing layer helpers.
 
 The November 16 CPU/runtime changes passed **205 focused tests**, including mixed precision, multiworker data loading, checkpoint validation, bitwise training resume, and two-process CPU DDP/FSDP checkpoint restoration:
 
@@ -663,6 +663,7 @@ jimm/
   augment.py        Image augmentation and policies
   train.py          Optimizer, train/eval steps, and the training loop
   train_cli.py      Training command-line parsing and configuration files
+  amp.py            Mixed-precision dtype resolution, casting, and FP16 loss scaling
   preprocess.py     Device-side normalization, random erasing, and Mixup/CutMix
   prefetch.py       Double-buffered host-to-device batch prefetching
   checkpoint.py     Orbax model and optimizer checkpointing

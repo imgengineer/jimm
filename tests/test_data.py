@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, cast
 
-import cv2  # pyright: ignore[reportMissingImports]
+import cv2
 import grain
 import numpy as np
 import pytest

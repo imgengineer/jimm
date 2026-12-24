@@ -6,9 +6,9 @@ Supports:
 """
 
 import jax
-import jax.numpy as jnp  # pyright: ignore[reportMissingImports]
-import optax  # pyright: ignore[reportMissingImports]
-from flax import nnx  # pyright: ignore[reportMissingImports]
+import jax.numpy as jnp
+import optax
+from flax import nnx
 
 __all__ = [
     "LabelSmoothingCrossEntropy",

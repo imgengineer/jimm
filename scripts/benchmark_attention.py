@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import tokamax
 from flax import nnx
 
+from jimm.amp import resolve_amp_dtype
 from jimm.attention import (
     dot_product_attention,
     gpu_compute_capability,
@@ -41,12 +42,8 @@ def main():
     if min(args.batch_size, args.seq_len, args.heads, args.head_dim, args.iterations) <= 0:
         parser.error("shape dimensions and iterations must be positive")
     cc = gpu_compute_capability()
-    dtype_name = (
-        ("float16" if cc is not None and cc < (8, 0) else "bfloat16")
-        if args.dtype == "auto"
-        else args.dtype
-    )
-    dtype = getattr(jnp, dtype_name)
+    dtype = resolve_amp_dtype(True, args.dtype) or jnp.float32
+    dtype_name = jnp.dtype(dtype).name
     shape = (args.batch_size, args.seq_len, args.heads, args.head_dim)
     keys = jax.random.split(jax.random.key(0), 4)
     inputs = tuple(jax.random.normal(key, shape, dtype) for key in keys[:3])

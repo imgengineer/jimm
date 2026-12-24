@@ -10,14 +10,14 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
+from .amp import _forward_with_precision, resolve_amp_dtype
 from .checkpoint import load_checkpoint
 from .compilation import configure_compilation_cache
 from .data import IMAGENET_MEAN, IMAGENET_STD, create_loader
 from .loss import _cross_entropy_losses
 from .prefetch import prefetch_stream
 from .preprocess import ImagePreprocess, preprocess_images
-from .registry import create_model, get_default_cfg
-from .train import _forward_with_precision, resolve_amp_dtype
+from .registry import create_model, get_default_cfg, is_model, list_models
 from .train_cli import ParseKwargs
 from .weights import load_pretrained
 
@@ -39,6 +39,7 @@ __all__ = [
     "resolve_amp_dtype",
     "resolve_data_config",
     "resolve_data_root",
+    "resolve_model_list",
     "setup_logging",
     "write_results_file",
 ]
@@ -149,6 +150,24 @@ def resolve_data_root(args):
     if not os.path.isdir(root):
         raise SystemExit(f"dataset directory does not exist: {root}")
     return root
+
+
+def resolve_model_list(spec, *, all_aliases=("all",)):
+    """Resolve a model name, wildcard, ``all`` alias, or file of names into a list."""
+    if spec in all_aliases:
+        return list_models()
+    if os.path.isfile(spec):
+        with open(spec) as file:
+            names = [line.strip() for line in file if line.strip()]
+        if not names:
+            raise SystemExit(f"model list is empty: {spec}")
+        return names
+    if is_model(spec):
+        return [spec]
+    names = list_models(spec)
+    if not names:
+        raise SystemExit(f"no models match {spec!r}")
+    return names
 
 
 def resolve_data_config(args):

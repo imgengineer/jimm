@@ -8,7 +8,7 @@ Mixup/CutMix remains NumPy friendly because it runs after Grain batching.
 
 import math
 
-import cv2  # pyright: ignore[reportMissingImports]
+import cv2
 import numpy as np
 
 _INTERPOLATIONS = {
@@ -31,7 +31,7 @@ class _RngAdapter:
         )
 
     def rand(self, *size):
-        return self._rng.random(size if size else None)
+        return self._rng.random(size or None)
 
     def randint(self, *args, **kwargs):
         integers = getattr(self._rng, "integers", None)

@@ -242,8 +242,9 @@ class MultiScaleFusionAdapter(nnx.Module):
             h, w = img.shape[1:3]
             if h < H or w < W:
                 # Nearest: output pixel i reads input floor(i * h / H).
-                img = img[:, (jnp.arange(H) * h) // H][:, :, (jnp.arange(W) * w) // W]
-            resized.append(img)
+                resized.append(img[:, (jnp.arange(H) * h) // H][:, :, (jnp.arange(W) * w) // W])
+            else:
+                resized.append(img)
         x = self.ffn(jnp.concatenate(resized, axis=-1))
         oh = ow = self.output_resolution
         if (oh, ow) != (H, W):

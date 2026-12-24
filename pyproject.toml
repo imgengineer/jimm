@@ -38,29 +38,35 @@ line-length = 100
 
 [tool.ruff.lint]
 # On top of the default correctness rules (E/F) and import sorting (I), keep the
-# syntax modern (UP) and catch likely bugs and needless verbosity (B, SIM, PIE,
-# RET, RSE, ISC, FLY, RUF). Reformatting is owned by `ruff format`, which is the
-# single source of truth for layout: line length is not re-checked by a lint
-# rule, and zip() strictness (B905) is ignored because it would change the
-# runtime behaviour of the ported model code.
+# syntax modern (UP, FURB, C4) and catch likely bugs and needless verbosity (B,
+# SIM, PIE, RET, RSE, ISC, FLY, RUF, PERF401, PLW0108, PLW2901). Reformatting is
+# owned by `ruff format`, which is the single source of truth for layout: line
+# length is not re-checked by a lint rule, zip() strictness (B905) is ignored
+# because it would change the runtime behaviour of ported model code, and dict()
+# calls (C408) remain allowed for compact config mappings.
 select = [
-  "E4",   # import placement
-  "E7",   # statement-level style
-  "E9",   # runtime errors
-  "F",    # pyflakes
-  "I",    # import sorting
-  "W",    # whitespace
-  "UP",   # modern Python syntax
-  "B",    # likely bugs
-  "SIM",  # simplifications
-  "PIE",  # misc lint
-  "RET",  # return statements
-  "RSE",  # raise style
-  "ISC",  # implicit string concatenation
-  "FLY",  # static join
-  "RUF",  # ruff-specific
+  "E4",       # import placement
+  "E7",       # statement-level style
+  "E9",       # runtime errors
+  "F",        # pyflakes
+  "I",        # import sorting
+  "W",        # whitespace
+  "UP",       # modern Python syntax
+  "B",        # likely bugs
+  "C4",       # comprehension simplifications
+  "SIM",      # simplifications
+  "PIE",      # misc lint
+  "RET",      # return statements
+  "RSE",      # raise style
+  "ISC",      # implicit string concatenation
+  "FLY",      # static join
+  "FURB",     # modern stdlib refurbishments
+  "PERF401",  # comprehension / extend instead of manual append loop
+  "PLW0108",  # unnecessary lambda wrappers
+  "PLW2901",  # overwritten loop variable
+  "RUF",      # ruff-specific
 ]
-ignore = ["B905"]
+ignore = ["B905", "C408"]
 
 [tool.ruff.lint.per-file-ignores]
 "jimm/models/__init__.py" = ["I001"]

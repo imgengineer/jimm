@@ -13,11 +13,11 @@ import os
 import tempfile
 from pathlib import Path
 
-import cv2  # pyright: ignore[reportMissingImports]
-import grain  # pyright: ignore[reportMissingImports]
-import jax  # pyright: ignore[reportMissingImports]
+import cv2
+import grain
+import jax
 import numpy as np
-from absl import flags  # pyright: ignore[reportMissingImports]
+from absl import flags
 
 from .augment import (
     AugmentOp,

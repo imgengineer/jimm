@@ -223,21 +223,21 @@ class LowFormer(ClassifierMixin, nnx.Module):
         self.num_features = self.head_hidden_size = head_widths[1]
         rates = [drop_path_rate * i / max(sum(depth_list) - 1, 1) for i in range(sum(depth_list))]
         stem = [ConvNormAct(in_chans, width_list[0], 3, 2, act=hswish, rngs=rngs)]
-        for i in range(depth_list[0]):
-            stem.append(
-                Residual(
-                    MBConv(
-                        width_list[0],
-                        width_list[0],
-                        expand_ratio=stem_expand_ratio,
-                        expand_groups=expand_groups,
-                        fused=fused_conv,
-                        rngs=rngs,
-                    ),
-                    drop_path=rates[i],
+        stem.extend(
+            Residual(
+                MBConv(
+                    width_list[0],
+                    width_list[0],
+                    expand_ratio=stem_expand_ratio,
+                    expand_groups=expand_groups,
+                    fused=fused_conv,
                     rngs=rngs,
-                )
+                ),
+                drop_path=rates[i],
+                rngs=rngs,
             )
+            for i in range(depth_list[0])
+        )
         self.stem = nnx.Sequential(*stem)
         stages, offset, chs = [], depth_list[0], width_list[0]
         for i, (width, depth) in enumerate(zip(width_list[1:], depth_list[1:])):
@@ -255,22 +255,22 @@ class LowFormer(ClassifierMixin, nnx.Module):
                     )
                 )
                 chs = width
-                for j in range(depth):
-                    blocks.append(
-                        LowFormerBlock(
-                            width,
-                            expand_ratio,
-                            fused_conv,
-                            expand_groups,
-                            attn,
-                            attn_mlp,
-                            attn_mlp_ratio,
-                            2 if i == 2 else 1,
-                            proj_drop_rate,
-                            rates[offset + j],
-                            rngs=rngs,
-                        )
+                blocks.extend(
+                    LowFormerBlock(
+                        width,
+                        expand_ratio,
+                        fused_conv,
+                        expand_groups,
+                        attn,
+                        attn_mlp,
+                        attn_mlp_ratio,
+                        2 if i == 2 else 1,
+                        proj_drop_rate,
+                        rates[offset + j],
+                        rngs=rngs,
                     )
+                    for j in range(depth)
+                )
             else:
                 for j in range(depth):
                     blocks.append(

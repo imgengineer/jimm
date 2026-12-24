@@ -136,7 +136,7 @@ class InceptionV4(ClassifierMixin, nnx.Module):
             ]
         )
         # mixed 3a/4a/5a stem blocks (inception-v4 specific)
-        self.s3a_b1 = lambda x: _pool3(x)
+        self.s3a_b1 = _pool3
         self.s3a_b2 = ConvBNAct(64, 96, 3, 2, padding="VALID", rngs=rngs)
         self.s4a_b1 = nnx.List(
             [ConvBNAct(160, 64, 1, rngs=rngs), ConvBNAct(64, 96, 3, padding="VALID", rngs=rngs)]
@@ -150,7 +150,7 @@ class InceptionV4(ClassifierMixin, nnx.Module):
             ]
         )
         self.s5a_b1 = ConvBNAct(192, 192, 3, 2, padding="VALID", rngs=rngs)
-        self.s5a_b2 = lambda x: _pool3(x)
+        self.s5a_b2 = _pool3
         self.mixed_a = nnx.List([InceptionA(384, rngs=rngs) for _ in range(4)])
         self.red_a = ReductionA(384, 192, 224, 256, 384, rngs=rngs)
         self.mixed_b = nnx.List([InceptionB(1024, rngs=rngs) for _ in range(7)])

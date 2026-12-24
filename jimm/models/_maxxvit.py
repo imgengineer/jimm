@@ -498,9 +498,9 @@ class MaxxVit(ClassifierMixin, nnx.Module):
         total = sum(depths)
         rates = [drop_path_rate * i / max(total - 1, 1) for i in range(total)]
         stages, in_chs, offset = [], self.stem.out_chs, 0
-        for dim, depth, kinds in zip(embed_dim, depths, block_type):
+        for dim, depth, raw_kinds in zip(embed_dim, depths, block_type):
             feat = (feat - 1) // 2 + 1
-            kinds = (kinds,) if isinstance(kinds, str) else tuple(kinds)
+            kinds = (raw_kinds,) if isinstance(raw_kinds, str) else tuple(raw_kinds)
             kinds = kinds + (kinds[-1],) * (depth - len(kinds))
             blocks = []
             for j, kind in enumerate(kinds[:depth]):

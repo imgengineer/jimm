@@ -48,19 +48,17 @@ def main(argv=None):
     if os.path.exists(args.output) and not args.force:
         raise SystemExit(f"output already exists: {args.output} (use --force to overwrite)")
 
-    manager = CheckpointManager(args.input)
-    try:
+    with CheckpointManager(args.input) as manager:
         steps = manager.all_steps()
         if not steps:
             raise SystemExit(f"no checkpoints found in {args.input}")
-        if args.no_sort:
-            selected = sorted(steps)[-args.n :]
-        else:
-            ranked = []
-            for step in steps:
-                metrics = manager.metrics(step) or {}
-                if args.metric_key in metrics:
-                    ranked.append((float(metrics[args.metric_key]), step))
+        selected = None
+        if not args.no_sort:
+            ranked = [
+                (float(metrics[args.metric_key]), step)
+                for step in steps
+                if args.metric_key in (metrics := manager.metrics(step) or {})
+            ]
             if ranked:
                 selected = [step for _, step in sorted(ranked)[-args.n :]]
             else:
@@ -69,7 +67,8 @@ def main(argv=None):
                     args.metric_key,
                     args.n,
                 )
-                selected = sorted(steps)[-args.n :]
+        if selected is None:
+            selected = sorted(steps)[-args.n :]
 
         model = create_model(
             args.model, num_classes=args.num_classes, rngs=nnx.Rngs(0), **args.model_kwargs
@@ -83,11 +82,8 @@ def main(argv=None):
                 total = jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), state)
             else:
                 total = jax.tree.map(lambda acc, x: acc + jnp.asarray(x, jnp.float32), total, state)
-        averaged = jax.tree.map(lambda x: x / len(selected), total)
-        nnx.update(model, averaged)
+        nnx.update(model, jax.tree.map(lambda x: x / len(selected), total))
         save_checkpoint(args.output, model, epoch=max(epochs))
-    finally:
-        manager.close()
 
     result = {
         "model": args.model,

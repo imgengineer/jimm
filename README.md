@@ -188,6 +188,17 @@ uv run python -c "import jax; print(jax.__version__, jax.devices())"
 
 Tokamax is installed by default; Triton is installed on Linux with `jax[cuda13]`, while macOS installs CPU JAX without Triton. On Ampere+ GPUs (sm_80+), half-precision (`bfloat16`/`float16`) attention uses [Tokamax's automatic backend selection](https://github.com/openxla/tokamax/blob/main/tokamax/_src/ops/attention/api.py) with heuristic kernel configurations. On pre-Ampere GPUs (such as Tesla T4, sm_75), short sequences use Flax XLA attention directly and long sequences (`T * S > 512²`) use Tokamax `xla_chunked` to keep attention memory O(N). Pass `--attn-autotune` to the training CLI, or call `jimm.attention.set_attention_autotuning(True)`, to benchmark candidate forward and backward kernels for each new shape on Ampere+ GPUs instead; later calls in the same process reuse the fastest configuration. Autotuning adds substantial compilation time for every new shape and process and typically improves step time only slightly. Unsupported shapes fall back to XLA. CPU and float32 keep Flax attention. No extra installation flags or model configuration changes are required.
 
+### Google Colab (T4 GPU)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/imgengineer/jimm/blob/main/notebooks/colab_t4_dev.ipynb)
+
+[notebooks/colab_t4_dev.ipynb](notebooks/colab_t4_dev.ipynb) provides a ready-to-run Colab T4 development workflow that automatically matches `jax[cuda12]` or `jax[cuda13]` to the host NVIDIA driver, mounts Google Drive for persistent XLA compilation caches and checkpoints, runs GPU unit tests, runs a T4 FP16 training smoke test, and benchmarks `jimm` against PyTorch `timm` (both eager and `torch.compile`) in isolated subprocesses via [scripts/benchmark_vs_pytorch.py](scripts/benchmark_vs_pytorch.py):
+
+```bash
+uv run python scripts/benchmark_vs_pytorch.py \
+    -b 32 --img-size 224 --bench both --amp --amp-dtype auto --compile-mode default
+```
+
 ### Classification and embeddings
 
 ```python
@@ -707,7 +718,8 @@ clean_checkpoint.py Model-only checkpoint export
 bulk_runner.py      Per-model script launcher
 distributed_train.sh Multi-host JAX launcher
 tests/              Regression and model tests
-scripts/            Forward/backpropagation checks and attention benchmark
+scripts/            Forward/backpropagation checks, attention and PyTorch benchmarks
+notebooks/          Google Colab T4 development and benchmark notebook
 pyproject.toml      Project metadata and dependency requirements
 uv.lock             Resolved dependency versions
 ```

@@ -24,6 +24,8 @@ _trunc = nnx.initializers.truncated_normal(0.02)
 class StdConv2dSame(nnx.Module):
     """Weight-standardized conv (eps 1e-8) with TensorFlow "SAME" padding."""
 
+    _amp_compute_dtype = True
+
     def __init__(self, in_chs, out_chs, kernel, stride=1, *, rngs):
         init = nnx.initializers.lecun_normal()
         self.kernel = nnx.Param(init(rngs.params(), (kernel, kernel, in_chs, out_chs)))

@@ -79,6 +79,69 @@ def _parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _run_predictions(
+    model, loader, *, amp, topk, output_type, preprocess, prefetch, log_freq, logger
+):
+    host_scores, host_indices = [], []
+    pending = None
+
+    def _flush(batch):
+        batch_scores, batch_indices = jax.device_get(batch)
+        host_scores.append(np.asarray(batch_scores))
+        host_indices.append(np.asarray(batch_indices))
+
+    try:
+        predict = nnx.cached_partial(_predict, model, graph=True, graph_updates=True)
+        for batch_index, (images, _) in enumerate(prefetch_batches(loader, prefetch)):
+            next_pending = predict(
+                images, amp=amp, topk=topk, output_type=output_type, preprocess=preprocess
+            )
+            # Transfer the previous batch while the current batch executes asynchronously,
+            # keeping device memory O(1) instead of holding all dataset outputs in VRAM.
+            if pending is not None:
+                _flush(pending)
+            pending = next_pending
+            if log_freq > 0 and (batch_index + 1) % log_freq == 0:
+                logger.info("Predict: [%d/%d]", batch_index + 1, len(loader))
+        if pending is not None:
+            _flush(pending)
+    finally:
+        loader.close()
+
+    if not host_indices:
+        raise RuntimeError("inference loader produced no batches")
+    return np.concatenate(host_scores, axis=0), np.concatenate(host_indices, axis=0)
+
+
+def _format_predictions(samples, scores, indices, class_names, *, topk, fullname, score_col):
+    predictions = []
+    for row in range(indices.shape[0]):
+        path = samples[row][0]
+        record = {"filename": str(path) if fullname else path.name}
+        for rank in range(topk):
+            suffix = "" if topk == 1 else f"_{rank}"
+            pred = int(indices[row, rank])
+            record[f"pred{suffix}"] = pred
+            record[f"label{suffix}"] = class_names.get(pred, "<unknown>")
+            record[f"{score_col}{suffix}"] = float(scores[row, rank])
+        predictions.append(record)
+    return predictions
+
+
+def _export_predictions(
+    predictions, *, model_name, img_size, results_file, results_dir, results_format
+):
+    results_file = results_file or f"{model_name}-{img_size}"
+    if results_dir:
+        os.makedirs(results_dir, exist_ok=True)
+        results_file = os.path.join(results_dir, results_file)
+    if os.path.splitext(results_file)[1] in (".csv", ".json"):
+        results_file = os.path.splitext(results_file)[0]
+    for fmt in results_format:
+        write_results_file(f"{results_file}.{fmt}", predictions, fmt)
+    return results_file
+
+
 def main(argv=None):
     args = _parse_args(argv)
     logger = setup_logging("inference")
@@ -93,71 +156,47 @@ def main(argv=None):
     root = resolve_data_root(args)
     data_config = resolve_data_config(args)
     model = create_eval_model(args, data_config)
-    preprocess = eval_preprocess(data_config)
     topk = min(args.topk, data_config["num_classes"])
 
     loader = build_eval_loader(args, data_config, root, normalize=False)
     dataset = loader.dataset
     if dataset is None:
         raise RuntimeError("loader did not expose its image folder metadata")
-    class_names = {index: name for name, index in dataset.class_to_idx.items()}
-    host_scores, host_indices = [], []
-    pending = None
-
-    def _flush(batch):
-        batch_scores, batch_indices = jax.device_get(batch)
-        host_scores.append(np.asarray(batch_scores))
-        host_indices.append(np.asarray(batch_indices))
-
-    try:
-        predict = nnx.cached_partial(_predict, model, graph=True, graph_updates=True)
-        for batch_index, (images, _) in enumerate(prefetch_batches(loader, args.prefetch)):
-            next_pending = predict(
-                images, amp=amp, topk=topk, output_type=args.output_type, preprocess=preprocess
-            )
-            # Transfer the previous batch while the current batch executes asynchronously,
-            # keeping device memory O(1) instead of holding all dataset outputs in VRAM.
-            if pending is not None:
-                _flush(pending)
-            pending = next_pending
-            if args.log_freq > 0 and (batch_index + 1) % args.log_freq == 0:
-                logger.info("Predict: [%d/%d]", batch_index + 1, len(loader))
-        if pending is not None:
-            _flush(pending)
-    finally:
-        loader.close()
-
-    if not host_indices:
-        raise RuntimeError("inference loader produced no batches")
-    scores = np.concatenate(host_scores, axis=0)
-    indices = np.concatenate(host_indices, axis=0)
+    scores, indices = _run_predictions(
+        model,
+        loader,
+        amp=amp,
+        topk=topk,
+        output_type=args.output_type,
+        preprocess=eval_preprocess(data_config),
+        prefetch=args.prefetch,
+        log_freq=args.log_freq,
+        logger=logger,
+    )
     if indices.shape[0] != len(dataset.samples):
         raise RuntimeError(
             f"loader produced {indices.shape[0]} predictions for {len(dataset.samples)} samples"
         )
 
-    predictions = []
-    for row in range(indices.shape[0]):
-        path = dataset.samples[row][0]
-        name = str(path) if args.fullname else path.name
-        record = {"filename": name}
-        for rank in range(topk):
-            suffix = "" if topk == 1 else f"_{rank}"
-            record[f"pred{suffix}"] = int(indices[row, rank])
-            record[f"label{suffix}"] = class_names.get(int(indices[row, rank]), "<unknown>")
-            record[f"{args.output_col or args.output_type}{suffix}"] = float(scores[row, rank])
-        predictions.append(record)
-
+    class_names = {index: name for name, index in dataset.class_to_idx.items()}
+    predictions = _format_predictions(
+        dataset.samples,
+        scores,
+        indices,
+        class_names,
+        topk=topk,
+        fullname=args.fullname,
+        score_col=args.output_col or args.output_type,
+    )
     img_size = data_config["img_size"]
-    results_file = args.results_file or f"{args.model}-{img_size}"
-    if args.results_dir:
-        os.makedirs(args.results_dir, exist_ok=True)
-        results_file = os.path.join(args.results_dir, results_file)
-    if os.path.splitext(results_file)[1] in (".csv", ".json"):
-        results_file = os.path.splitext(results_file)[0]
-    for fmt in args.results_format:
-        write_results_file(f"{results_file}.{fmt}", predictions, fmt)
-
+    results_file = _export_predictions(
+        predictions,
+        model_name=args.model,
+        img_size=img_size,
+        results_file=args.results_file,
+        results_dir=args.results_dir,
+        results_format=args.results_format,
+    )
     if not args.no_console_results:
         print(json.dumps(predictions, indent=4))
 

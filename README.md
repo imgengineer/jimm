@@ -657,13 +657,15 @@ jimm/
   registry.py       Model creation, registration, and configuration
   models/           Architecture implementations and shared helpers
   layers.py         Common NNX layers and classifier utilities
+  conv.py           NHWC grouped-convolution custom VJP and dispatch
   attention.py      Shared attention and Tokamax dispatch
   features.py       Intermediate feature extraction
   data.py           ImageFolder datasets and Grain loaders
-  augment.py        Image augmentation and policies
-  train.py          Optimizer, train/eval steps, and the training loop
+  augment.py        Image augmentation facade and Mixup/CutMix helpers
+  auto_augment.py   AutoAugment, RandAugment, AugMix, and TrivialAugment policies
+  train.py          Optimizer, train/eval steps, FSDP sharding, and training loop
   train_cli.py      Training command-line parsing and configuration files
-  amp.py            Mixed-precision dtype resolution, casting, and FP16 loss scaling
+  amp.py            Mixed-precision autocast, dtype casting, and FP16 loss scaling
   preprocess.py     Device-side normalization, random erasing, and Mixup/CutMix
   prefetch.py       Double-buffered host-to-device batch prefetching
   checkpoint.py     Orbax model and optimizer checkpointing

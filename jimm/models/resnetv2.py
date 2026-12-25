@@ -21,6 +21,8 @@ from ..registry import _cfg, register_model
 class StdConv2d(nnx.Module):
     """Weight-standardized convolution (per output channel, eps 1e-8) with PyTorch padding."""
 
+    _amp_compute_dtype = True
+
     def __init__(self, in_chs, out_chs, kernel, stride=1, *, rngs):
         init = nnx.initializers.lecun_normal()
         self.kernel = nnx.Param(init(rngs.params(), (kernel, kernel, in_chs, out_chs)))

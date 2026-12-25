@@ -283,21 +283,20 @@ def _load_config(parser, path):
     return converted
 
 
-def _validate_args(parser, args):
-    args.data_dir = args.data_dir or args.data
-    if not args.data_dir:
-        parser.error("a dataset root is required: --data-dir DIR or positional DIR")
-    if isinstance(args.resume, str) and args.resume and not os.path.isdir(args.resume):
-        parser.error(f"resume directory does not exist: {args.resume}")
-    if args.input_size is not None:
-        channels, height, width = args.input_size
-        if channels != 3 or height != width or height <= 0:
-            parser.error("--input-size must specify square RGB input: 3 H H")
-        args.img_size = height
-    if args.validation_batch_size is None:
-        args.validation_batch_size = args.batch_size
+def _flag(name):
+    return f"--{name.replace('_', '-')}"
 
-    for name in (
+
+def _is_finite_in(value, low=None, high=None, *, low_inc=True, high_inc=True):
+    if not np.isfinite(value):
+        return False
+    if low is not None and (value < low if low_inc else value <= low):
+        return False
+    return high is None or (value <= high if high_inc else value < high)
+
+
+def _validate_numeric_args(parser, args):
+    positive_ints = (
         "epochs",
         "batch_size",
         "validation_batch_size",
@@ -307,16 +306,16 @@ def _validate_args(parser, args):
         "prefetch",
         "log_interval",
         "recount",
-    ):
-        if getattr(args, name) <= 0:
-            parser.error(f"--{name.replace('_', '-')} must be positive")
-    for name in ("workers", "seed"):
-        if getattr(args, name) < 0:
-            parser.error(f"--{name} must be non-negative")
-    for name in ("steps_per_epoch", "max_to_keep"):
-        if (val := getattr(args, name)) is not None and val <= 0:
-            parser.error(f"--{name.replace('_', '-')} must be positive")
-    for name in (
+        "steps_per_epoch",
+        "max_to_keep",
+    )
+    for name in positive_ints:
+        if (value := getattr(args, name)) is not None and value <= 0:
+            parser.error(f"{_flag(name)} must be positive")
+    for name in ("workers", "seed", "warmup_epochs", "profile_step"):
+        if (value := getattr(args, name)) is not None and value < 0:
+            parser.error(f"{_flag(name)} must be non-negative")
+    non_negative_floats = (
         "lr",
         "weight_decay",
         "clip_grad",
@@ -324,11 +323,11 @@ def _validate_args(parser, args):
         "cutmix_alpha",
         "color_jitter",
         "warmup_lr",
-    ):
-        value = getattr(args, name)
-        if not np.isfinite(value) or value < 0:
-            parser.error(f"--{name.replace('_', '-')} must be finite and non-negative")
-    for name in (
+    )
+    for name in non_negative_floats:
+        if not _is_finite_in(getattr(args, name), low=0):
+            parser.error(f"{_flag(name)} must be finite and non-negative")
+    unit_floats = (
         "smoothing",
         "hflip",
         "vflip",
@@ -338,18 +337,17 @@ def _validate_args(parser, args):
         "mixup_switch_prob",
         "reprob",
         "drop",
-    ):
-        value = getattr(args, name)
-        if not np.isfinite(value) or not 0 <= value <= 1:
-            parser.error(f"--{name.replace('_', '-')} must be between 0 and 1")
-    if not np.isfinite(args.drop_path) or not 0 <= args.drop_path < 1:
+        "color_jitter_prob",
+    )
+    for name in unit_floats:
+        if (value := getattr(args, name)) is not None and not _is_finite_in(value, 0, 1):
+            parser.error(f"{_flag(name)} must be between 0 and 1")
+    if not _is_finite_in(args.drop_path, 0, 1, high_inc=False):
         parser.error("--drop-path must be between 0 (inclusive) and 1 (exclusive)")
-    if args.color_jitter_prob is not None and (
-        not np.isfinite(args.color_jitter_prob) or not 0 <= args.color_jitter_prob <= 1
-    ):
-        parser.error("--color-jitter-prob must be between 0 and 1")
-    if not np.isfinite(args.crop_pct) or not 0 < args.crop_pct <= 1:
+    if not _is_finite_in(args.crop_pct, 0, 1, low_inc=False):
         parser.error("--crop-pct must be between 0 (exclusive) and 1 (inclusive)")
+    if args.min_lr is not None and not _is_finite_in(args.min_lr, 0, args.lr):
+        parser.error("--min-lr must be finite and satisfy 0 <= min-lr <= lr")
     for name in ("scale", "ratio"):
         low, high = getattr(args, name)
         if not np.all(np.isfinite((low, high))) or not 0 < low <= high:
@@ -364,21 +362,30 @@ def _validate_args(parser, args):
         or np.any(np.asarray(args.std) <= 0)
     ):
         parser.error("--mean and --std must be finite; std must be positive")
-    if (
-        not np.isfinite(args.opt_eps)
-        or args.opt_eps <= 0
-        or not np.all(np.isfinite(args.opt_betas))
-        or not all(0 <= value < 1 for value in args.opt_betas)
+    if not _is_finite_in(args.opt_eps, low=0, low_inc=False) or not all(
+        _is_finite_in(value, 0, 1, high_inc=False) for value in args.opt_betas
     ):
         parser.error(
             "--opt-eps must be positive and --opt-betas must be between 0 and 1 (exclusive)"
         )
-    if args.warmup_epochs is not None and args.warmup_epochs < 0:
-        parser.error("--warmup-epochs must be non-negative")
-    if args.min_lr is not None and (
-        not np.isfinite(args.min_lr) or not 0 <= args.min_lr <= args.lr
-    ):
-        parser.error("--min-lr must be finite and satisfy 0 <= min-lr <= lr")
+
+
+def _validate_args(parser, args):
+    args.data_dir = args.data_dir or args.data
+    if not args.data_dir:
+        parser.error("a dataset root is required: --data-dir DIR or positional DIR")
+    if isinstance(args.resume, str) and args.resume and not os.path.isdir(args.resume):
+        parser.error(f"resume directory does not exist: {args.resume}")
+    if args.input_size is not None:
+        channels, height, width = args.input_size
+        if channels != 3 or height != width or height <= 0:
+            parser.error("--input-size must specify square RGB input: 3 H H")
+        args.img_size = height
+    if args.validation_batch_size is None:
+        args.validation_batch_size = args.batch_size
+
+    _validate_numeric_args(parser, args)
+
     reserved = {"rngs", "num_classes", "drop_path_rate", "drop_rate", "global_pool"}.intersection(
         args.model_kwargs
     )
@@ -386,8 +393,6 @@ def _validate_args(parser, args):
         parser.error(f"use dedicated CLI options for these model kwargs: {sorted(reserved)}")
     if (args.profile_step is None) != (args.profile_dir is None):
         parser.error("--profile-step and --profile-dir must be used together")
-    if args.profile_step is not None and args.profile_step < 0:
-        parser.error("--profile-step must be non-negative")
     dist_options = (args.dist_coordinator_address, args.dist_num_processes, args.dist_process_id)
     if any(value is not None for value in dist_options) and not all(
         value is not None for value in dist_options

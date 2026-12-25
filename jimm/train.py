@@ -112,25 +112,28 @@ def init_distributed(coordinator_address=None, num_processes=None, process_id=No
                 print(f"[Warning] Auto jax.distributed.initialize() skipped: {e}")
 
 
-def fsdp_shard_model(model_or_opt, mesh, mesh_axis="data"):
-    """Shards parameters and optimizer states across the mesh axis (ZeRO-3 / FSDP)."""
+def _fsdp_sharding(val, mesh, mesh_axis):
     num_devices = len(mesh.devices)
     P = jax.sharding.PartitionSpec
-    for _path, node in nnx.graph.iter_graph(model_or_opt):
-        if isinstance(node, nnx.Variable):
-            val = node.get_value()
-            if isinstance(val, (jax.Array, np.ndarray)) and val.ndim >= 1:
-                if val.shape[0] % num_devices == 0:
-                    spec = P(mesh_axis, *(None,) * (val.ndim - 1))
-                elif val.ndim == 4 and val.shape[-1] % num_devices == 0:
-                    # Shard 4D Conv kernels (H, W, In, Out) along the output channel axis
-                    spec = P(None, None, None, mesh_axis)
-                else:
-                    spec = P()  # replicate if leading dimension is not evenly divisible
-            else:
-                continue
-            sharding = jax.sharding.NamedSharding(mesh, spec)
-            node.set_value(jax.device_put(val, sharding))
+    if val.shape[0] % num_devices == 0:
+        spec = P(mesh_axis, *(None,) * (val.ndim - 1))
+    elif val.ndim == 4 and val.shape[-1] % num_devices == 0:
+        # Shard 4D Conv kernels (H, W, In, Out) along the output channel axis
+        spec = P(None, None, None, mesh_axis)
+    else:
+        spec = P()  # replicate if leading dimension is not evenly divisible
+    return jax.sharding.NamedSharding(mesh, spec)
+
+
+def fsdp_shard_model(model_or_opt, mesh, mesh_axis="data"):
+    """Shards parameters and optimizer states across the mesh axis (ZeRO-3 / FSDP)."""
+
+    def _shard(val):
+        if isinstance(val, (jax.Array, np.ndarray)) and val.ndim >= 1:
+            return jax.device_put(val, _fsdp_sharding(val, mesh, mesh_axis))
+        return val
+
+    nnx.update(model_or_opt, jax.tree.map(_shard, nnx.state(model_or_opt)))
 
 
 def prefetch_to_device(
@@ -269,42 +272,38 @@ def _accum_gradients(model, images, labels, smoothing, amp, mixup, rng, preproce
     """Accumulate gradients and metrics over ``images.shape[0]`` micro-batches via ``lax.scan``."""
     num_micro = images.shape[0]
     graphdef, params, other_state = nnx.split(model, nnx.Param, ...)
-    pure_other = nnx.to_pure_dict(other_state) if other_state else {}
     init_carry = (
         jax.tree.map(jnp.zeros_like, params),
-        pure_other,
+        other_state,
         jnp.zeros((), jnp.float32),
         jnp.zeros((), jnp.float32),
     )
 
     def accum_body(carry, micro):
-        g_acc, state_dict, l_acc, a_acc = carry
+        g_acc, curr_other, l_acc, a_acc = carry
         micro_images, micro_labels, micro_idx = micro
         micro_rng = None if rng is None else jax.random.fold_in(rng, micro_idx)
         micro_images, micro_labels = _prepare_batch(
             micro_images, micro_labels, preprocess, mixup, micro_rng
         )
-        sub_model = nnx.merge(graphdef, params, other_state, copy=True)
-        if state_dict:
-            nnx.update(sub_model, state_dict)
+        sub_model = nnx.merge(graphdef, params, curr_other, copy=True)
         micro_loss, micro_logits, micro_grads = _value_and_grad(
             sub_model, micro_images, micro_labels, smoothing, amp, scale
         )
         _, _, next_other = nnx.split(sub_model, nnx.Param, ...)
-        next_state_dict = nnx.to_pure_dict(next_other) if next_other else {}
         g_acc = jax.tree.map(jnp.add, g_acc, micro_grads)
         return (
             g_acc,
-            next_state_dict,
+            next_other,
             l_acc + micro_loss,
             a_acc + _accuracy(micro_logits, micro_labels),
         ), None
 
-    (grad_acc, final_state_dict, loss_acc, acc_acc), _ = jax.lax.scan(
+    (grad_acc, final_other, loss_acc, acc_acc), _ = jax.lax.scan(
         accum_body, init_carry, (images, labels, jnp.arange(num_micro))
     )
-    if final_state_dict:
-        nnx.update(model, final_state_dict)
+    if final_other:
+        nnx.update(model, final_other)
     inv_micro = jnp.asarray(1.0 / num_micro, jnp.float32)
     return (
         loss_acc * inv_micro,
@@ -447,20 +446,68 @@ def make_cached_eval_step(model, amp=False, preprocess=None):
     )
 
 
-def _init_runtime(args):
+class _Runtime(NamedTuple):
+    rank: int
+    world_size: int
+    local_devices: list
+    total_devices: list
+
+
+class _Shardings(NamedTuple):
+    mesh: jax.sharding.Mesh
+    train_data: jax.sharding.NamedSharding
+    train_label: jax.sharding.NamedSharding
+    eval_data: jax.sharding.NamedSharding
+    eval_label: jax.sharding.NamedSharding
+
+
+class _StepProfiler:
+    """Manage single-step JAX profiler capture and guaranteed trace teardown."""
+
+    def __init__(self, profile_dir, profile_step, rank):
+        self.profile_dir = profile_dir
+        self.profile_step = profile_step
+        self.rank = rank
+        self.active = False
+
+    def maybe_start(self, global_step):
+        if self.profile_dir and global_step == self.profile_step:
+            if self.rank == 0:
+                print(
+                    f"  [Profiler] Starting JAX trace at global step {global_step} "
+                    f"-> {self.profile_dir}"
+                )
+            jax.profiler.start_trace(self.profile_dir)
+            self.active = True
+
+    def maybe_stop(self, signal=None):
+        if not self.active:
+            return
+        if signal is not None:
+            signal.block_until_ready()
+        self.active = False
+        jax.profiler.stop_trace()
+        if signal is not None and self.rank == 0:
+            print(f"  [Profiler] JAX trace completed and written to {self.profile_dir}")
+
+
+def _init_runtime(args) -> _Runtime:
     """Configure compilation caching and the cluster; return the device facts."""
     configure_compilation_cache(args.compilation_cache)
     init_distributed(args.dist_coordinator_address, args.dist_num_processes, args.dist_process_id)
     if args.attn_autotune:
         set_attention_autotuning(True)
-    return jax.process_index(), jax.process_count(), jax.local_devices(), jax.devices()
+    return _Runtime(
+        rank=jax.process_index(),
+        world_size=jax.process_count(),
+        local_devices=jax.local_devices(),
+        total_devices=jax.devices(),
+    )
 
 
-def _print_setup(
-    args, rank, world_size, local_devices, total_devices, global_batch_size, amp_dtype=None
-):
+def _print_setup(args, runtime: _Runtime, global_batch_size, amp_dtype=None):
     """Print the MaxText-style run banner on the coordinator host."""
-    if rank != 0:
+    if runtime.rank != 0:
         return
     amp_label = "disabled (float32)" if amp_dtype is None else jnp.dtype(amp_dtype).name
     if amp_dtype == jnp.float16:
@@ -474,9 +521,12 @@ def _print_setup(
     print(
         f"  Parallel mode:       {'FSDP (ZeRO-3 Sharded)' if args.fsdp else 'DDP (Replicated Weights)'}"
     )
-    print(f"  Hosts (processes):   {world_size}")
-    print(f"  Total devices:       {len(total_devices)} (devices: {[d.id for d in total_devices]})")
-    print(f"  Local devices/host:  {len(local_devices)}")
+    print(f"  Hosts (processes):   {runtime.world_size}")
+    print(
+        f"  Total devices:       {len(runtime.total_devices)} "
+        f"(devices: {[d.id for d in runtime.total_devices]})"
+    )
+    print(f"  Local devices/host:  {len(runtime.local_devices)}")
     print(f"  Process-local batch: {local_batch_label}")
     print(f"  Global batch size:   {global_batch_size}")
     print(f"  Architecture:        {args.model} (classes: {args.num_classes})")
@@ -511,19 +561,18 @@ def _create_preprocess(args):
     )
 
 
-def _create_shardings(total_devices, grad_accum_steps=1):
+def _create_shardings(total_devices, grad_accum_steps=1) -> _Shardings:
     """Build the 1-D data-parallel mesh and the SPMD shardings used by the run."""
     mesh = jax.sharding.Mesh(total_devices, ("data",))
     P = jax.sharding.PartitionSpec
-    eval_data_sharding = jax.sharding.NamedSharding(mesh, P("data", None, None, None))
-    eval_label_sharding = jax.sharding.NamedSharding(mesh, P("data"))
+    eval_data = jax.sharding.NamedSharding(mesh, P("data", None, None, None))
+    eval_label = jax.sharding.NamedSharding(mesh, P("data"))
     if grad_accum_steps > 1:
-        train_data_sharding = jax.sharding.NamedSharding(mesh, P(None, "data", None, None, None))
-        train_label_sharding = jax.sharding.NamedSharding(mesh, P(None, "data"))
+        train_data = jax.sharding.NamedSharding(mesh, P(None, "data", None, None, None))
+        train_label = jax.sharding.NamedSharding(mesh, P(None, "data"))
     else:
-        train_data_sharding = eval_data_sharding
-        train_label_sharding = eval_label_sharding
-    return mesh, train_data_sharding, train_label_sharding, eval_data_sharding, eval_label_sharding
+        train_data, train_label = eval_data, eval_label
+    return _Shardings(mesh, train_data, train_label, eval_data, eval_label)
 
 
 def _stack_microbatches(data_iter, grad_accum_steps):
@@ -657,7 +706,7 @@ def _write_run_config(args, output_dir):
         )
 
 
-def _validate(args, val_loader, cached_eval_step, data_sharding, eval_label_sharding):
+def _validate(args, val_loader, cached_eval_step, shardings: _Shardings):
     """Run one validation pass and return its finite mean loss and accuracy.
 
     Every host must execute the SPMD validation step; the caller reports it on rank 0.
@@ -667,10 +716,10 @@ def _validate(args, val_loader, cached_eval_step, data_sharding, eval_label_shar
     v_losses, v_accuracies, v_counts = [], [], []
     val_stream = prefetch_to_device(
         iter(val_loader),
-        data_sharding,
-        eval_label_sharding,
+        shardings.eval_data,
+        shardings.eval_label,
         prefetch_size=args.prefetch,
-        mask_sharding=eval_label_sharding,
+        mask_sharding=shardings.eval_label,
     )
     for v_images, v_labels, v_valid in val_stream:
         val_loss, val_acc = cached_eval_step(v_images, v_labels, valid=v_valid)
@@ -682,32 +731,115 @@ def _validate(args, val_loader, cached_eval_step, data_sharding, eval_label_shar
     return _mean_metrics(v_losses, v_accuracies, v_counts)
 
 
+def _log_step(epoch, step, steps_per_epoch, loss, acc, global_batch_size, t_steady, steady_steps):
+    # Single batched device-to-host sync waits for async work before measuring throughput.
+    step_loss, step_acc = jax.device_get((loss, acc))
+    elapsed = time.perf_counter() - t_steady
+    step_time_ms = (elapsed / steady_steps) * 1000.0
+    img_per_sec = (global_batch_size * steady_steps) / max(elapsed, 1e-6)
+    print(
+        f"epoch {epoch:>3} [{step + 1:>4}/{steps_per_epoch}]: "
+        f"loss {float(step_loss):.4f} acc {float(step_acc):.4f} | "
+        f"{img_per_sec:7.1f} img/s ({step_time_ms:.1f}ms/step)",
+        flush=True,
+    )
+
+
+def _run_epoch(
+    epoch,
+    *,
+    args,
+    rank,
+    global_batch_size,
+    steps_per_epoch,
+    global_step,
+    compiled_first_step,
+    device_data_stream,
+    cached_train_step,
+    train_rng,
+    profiler: _StepProfiler,
+):
+    """Run one training epoch and return ``(loss_avg, acc_avg, epoch_time, global_step, compiled)``."""
+    t_epoch_start = time.perf_counter()
+    losses, accuracies = [], []
+    t_steady_start = t_epoch_start if compiled_first_step else None
+    steady_steps = 0
+
+    for step in range(steps_per_epoch):
+        profiler.maybe_start(global_step)
+        t_step_start = time.perf_counter()
+        images, labels = next(device_data_stream)
+
+        if train_rng is not None:
+            step_rng = jax.random.fold_in(train_rng, global_step)
+            loss, acc = cached_train_step(images, labels, args.smoothing, rng=step_rng)
+        else:
+            loss, acc = cached_train_step(images, labels, args.smoothing)
+
+        if not compiled_first_step:
+            # Block on the first step to measure XLA compilation time accurately.
+            loss.block_until_ready()
+            compile_time = time.perf_counter() - t_step_start
+            if rank == 0:
+                print(f"  [XLA] Step 0 compiled and executed in {compile_time:.2f}s", flush=True)
+            compiled_first_step = True
+            # Objects alive now (modules, compiled steps, data pipeline) last the
+            # whole run. Freezing them stops the cyclic GC, which allocations in
+            # every step dispatch trigger, from rescanning them: with Tokamax
+            # imported before the first compile, RepViT-M0.9 steps took 19.8 ms
+            # instead of 13.0 ms.
+            gc.collect()
+            gc.freeze()
+            t_steady_start = time.perf_counter()
+        else:
+            steady_steps += 1
+
+        losses.append(loss)
+        accuracies.append(acc)
+        del images, labels
+
+        if (
+            (step + 1) % args.log_interval == 0
+            and rank == 0
+            and t_steady_start is not None
+            and steady_steps > 0
+        ):
+            _log_step(
+                epoch,
+                step,
+                steps_per_epoch,
+                loss,
+                acc,
+                global_batch_size,
+                t_steady_start,
+                steady_steps,
+            )
+
+        # Capture exactly the requested step, including its input transfer.
+        profiler.maybe_stop(loss)
+        global_step += 1
+
+    loss_avg, acc_avg = _mean_metrics(losses, accuracies)
+    return loss_avg, acc_avg, time.perf_counter() - t_epoch_start, global_step, compiled_first_step
+
+
 def main(argv=None):
     """Build the run, then train (and validate) for ``--epochs`` epochs."""
     args = parse_args(argv)
-
-    rank, world_size, local_devices, total_devices = _init_runtime(args)
+    runtime = _init_runtime(args)
     amp_dtype = resolve_amp_dtype(args.amp, args.amp_dtype)
-    global_batch_size = args.batch_size * args.grad_accum_steps * world_size
-    _print_setup(
-        args, rank, world_size, local_devices, total_devices, global_batch_size, amp_dtype=amp_dtype
-    )
+    global_batch_size = args.batch_size * args.grad_accum_steps * runtime.world_size
+    _print_setup(args, runtime, global_batch_size, amp_dtype=amp_dtype)
 
     mixup = _create_mixup(args)
     # Loaders yield uint8 images; compiled steps normalize them and erase training
     # samples on device, like timm's prefetcher.
     preprocess = _create_preprocess(args)
-    (
-        mesh,
-        train_data_sharding,
-        train_label_sharding,
-        eval_data_sharding,
-        eval_label_sharding,
-    ) = _create_shardings(total_devices, args.grad_accum_steps)
+    shardings = _create_shardings(runtime.total_devices, args.grad_accum_steps)
 
     model = _create_model(args)
-    train_loader, steps_per_epoch = _create_train_loader(args, rank, local_devices)
-    val_loader = _create_val_loader(args, local_devices)
+    train_loader, steps_per_epoch = _create_train_loader(args, runtime.rank, runtime.local_devices)
+    val_loader = _create_val_loader(args, runtime.local_devices)
     optimizer = make_optimizer(
         model,
         args.lr,
@@ -722,8 +854,6 @@ def main(argv=None):
         min_lr=args.min_lr,
     )
     loss_scale = DynamicLossScale() if amp_dtype == jnp.float16 else None
-    # Step-numbered checkpoint manager with retention; when validation runs,
-    # additionally retain the epoch with the best val accuracy.
     output_dir = os.path.join(args.output, args.experiment or args.model)
     ckpt_manager = CheckpointManager(
         output_dir,
@@ -731,13 +861,11 @@ def main(argv=None):
         best_fn=(lambda m: m["val_acc"]) if val_loader is not None else None,
         best_mode="max",
     )
-
-    compiled_first_step = False
-    profile_active = False
+    profiler = _StepProfiler(args.profile_dir, args.profile_step, runtime.rank)
 
     try:
-        start_epoch = _restore_run(args, model, optimizer, ckpt_manager, rank)
-        if rank == 0:
+        start_epoch = _restore_run(args, model, optimizer, ckpt_manager, runtime.rank)
+        if runtime.rank == 0:
             _write_run_config(args, output_dir)
 
         global_step = start_epoch * steps_per_epoch
@@ -746,10 +874,9 @@ def main(argv=None):
 
         # Apply FSDP sharding after any resume so restored arrays get sharded too.
         if args.fsdp:
-            fsdp_shard_model(model, mesh)
-            fsdp_shard_model(optimizer, mesh)
+            fsdp_shard_model(model, shardings.mesh)
+            fsdp_shard_model(optimizer, shardings.mesh)
 
-        # One cached JIT train step and (optionally) one cached JIT eval step.
         model.train()
         cached_train_step = make_cached_train_step(
             model,
@@ -760,7 +887,7 @@ def main(argv=None):
             loss_scale=loss_scale,
         )
         train_rng = (
-            jax.random.fold_in(jax.random.key(args.seed), rank)
+            jax.random.fold_in(jax.random.key(args.seed), runtime.rank)
             if mixup is not None or preprocess.re_prob > 0
             else None
         )
@@ -772,112 +899,40 @@ def main(argv=None):
         )
         model.train()
 
-        # Async host-to-device prefetch pipeline (MaxText pattern).
         device_data_stream = prefetch_to_device(
             _stack_microbatches(iter(train_loader), args.grad_accum_steps),
-            train_data_sharding,
-            train_label_sharding,
+            shardings.train_data,
+            shardings.train_label,
             prefetch_size=args.prefetch,
         )
 
+        compiled_first_step = False
         for epoch in range(start_epoch, args.epochs):
-            t_epoch_start = time.perf_counter()
-            losses, accuracies = [], []
-            t_steady_start = t_epoch_start if compiled_first_step else None
-            steady_steps = 0
-
-            for step in range(steps_per_epoch):
-                # Start the JAX profiler trace at the requested global step.
-                if args.profile_dir and global_step == args.profile_step:
-                    if rank == 0:
-                        print(
-                            f"  [Profiler] Starting JAX trace at global step {global_step} -> {args.profile_dir}"
-                        )
-                    jax.profiler.start_trace(args.profile_dir)
-                    profile_active = True
-
-                t_step_start = time.perf_counter()
-                images, labels = next(device_data_stream)
-
-                if train_rng is not None:
-                    step_rng = jax.random.fold_in(train_rng, global_step)
-                    loss, acc = cached_train_step(images, labels, args.smoothing, rng=step_rng)
-                else:
-                    loss, acc = cached_train_step(images, labels, args.smoothing)
-
-                if not compiled_first_step:
-                    # Block on the first step to measure XLA compilation time accurately.
-                    loss.block_until_ready()
-                    compile_time = time.perf_counter() - t_step_start
-                    if rank == 0:
-                        print(
-                            f"  [XLA] Step 0 compiled and executed in {compile_time:.2f}s",
-                            flush=True,
-                        )
-                    compiled_first_step = True
-                    # Objects alive now (modules, compiled steps, data pipeline) last the
-                    # whole run. Freezing them stops the cyclic GC, which allocations in
-                    # every step dispatch trigger, from rescanning them: with Tokamax
-                    # imported before the first compile, RepViT-M0.9 steps took 19.8 ms
-                    # instead of 13.0 ms.
-                    gc.collect()
-                    gc.freeze()
-                    t_steady_start = time.perf_counter()
-                else:
-                    steady_steps += 1
-
-                losses.append(loss)
-                accuracies.append(acc)
-                del images, labels
-
-                # Periodic step logging (MaxText style).
-                if (
-                    (step + 1) % args.log_interval == 0
-                    and rank == 0
-                    and t_steady_start is not None
-                    and steady_steps > 0
-                ):
-                    # Materializing metrics waits for asynchronous device work
-                    # before measuring completed training throughput.
-                    step_loss = float(loss)
-                    step_acc = float(acc)
-                    elapsed_steady = time.perf_counter() - t_steady_start
-                    step_time_ms = (elapsed_steady / steady_steps) * 1000.0
-                    img_per_sec = (global_batch_size * steady_steps) / max(elapsed_steady, 1e-6)
-                    print(
-                        f"epoch {epoch:>3} [{step + 1:>4}/{steps_per_epoch}]: "
-                        f"loss {step_loss:.4f} acc {step_acc:.4f} | "
-                        f"{img_per_sec:7.1f} img/s ({step_time_ms:.1f}ms/step)",
-                        flush=True,
-                    )
-
-                # Capture exactly the requested step, including its input transfer.
-                if profile_active:
-                    loss.block_until_ready()
-                    profile_active = False
-                    jax.profiler.stop_trace()
-                    if rank == 0:
-                        print(f"  [Profiler] JAX trace completed and written to {args.profile_dir}")
-
-                global_step += 1
-
-            loss_avg, acc_avg = _mean_metrics(losses, accuracies)
-            epoch_time = time.perf_counter() - t_epoch_start
+            loss_avg, acc_avg, epoch_time, global_step, compiled_first_step = _run_epoch(
+                epoch,
+                args=args,
+                rank=runtime.rank,
+                global_batch_size=global_batch_size,
+                steps_per_epoch=steps_per_epoch,
+                global_step=global_step,
+                compiled_first_step=compiled_first_step,
+                device_data_stream=device_data_stream,
+                cached_train_step=cached_train_step,
+                train_rng=train_rng,
+                profiler=profiler,
+            )
             epoch_img_per_sec = (global_batch_size * steps_per_epoch) / max(epoch_time, 1e-6)
             msg = (
                 f"epoch {epoch:>3} summary: loss {loss_avg:.4f} acc {acc_avg:.4f} "
                 f"| {epoch_img_per_sec:7.1f} img/s ({epoch_time:.2f}s)"
             )
-
             v_acc_avg = None
             if val_loader is not None and cached_eval_step is not None:
-                v_loss_avg, v_acc_avg = _validate(
-                    args, val_loader, cached_eval_step, eval_data_sharding, eval_label_sharding
-                )
-                if rank == 0:
+                v_loss_avg, v_acc_avg = _validate(args, val_loader, cached_eval_step, shardings)
+                if runtime.rank == 0:
                     msg += f" | val loss {v_loss_avg:.4f} val acc {v_acc_avg:.4f}"
 
-            if rank == 0:
+            if runtime.rank == 0:
                 print(msg, flush=True)
             # Orbax synchronizes all hosts and writes their addressable shards.
             metrics = {"val_acc": v_acc_avg} if v_acc_avg is not None else None
@@ -885,9 +940,7 @@ def main(argv=None):
 
     finally:
         try:
-            if profile_active:
-                profile_active = False
-                jax.profiler.stop_trace()
+            profiler.maybe_stop()
         finally:
             train_loader.close()
             if val_loader is not None:

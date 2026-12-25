@@ -26,6 +26,8 @@ _ACTS = {"gelu": lambda x: nnx.gelu(x, approximate=False), "silu": nnx.silu, "re
 class ScaledStdConv(nnx.Module):
     """Conv with scaled weight standardization: ``gain * gamma * (w - mean) / (std * sqrt(fan_in))``."""
 
+    _amp_compute_dtype = True
+
     def __init__(
         self,
         in_chs,

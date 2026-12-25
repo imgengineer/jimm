@@ -1,4 +1,6 @@
-"""Mixed-precision (AMP) dtype resolution, forward casting, and FP16 loss scaling."""
+"""Mixed-precision (AMP) dtype resolution, autocast context, and FP16 loss scaling."""
+
+from contextlib import contextmanager
 
 import jax
 import jax.numpy as jnp
@@ -6,25 +8,23 @@ import numpy as np
 from flax import nnx
 
 from . import attention
-from .models.nfnet import ScaledStdConv
-from .models.resnetv2 import StdConv2d
-from .models.vision_transformer_hybrid import StdConv2dSame
 
 __all__ = [
     "DynamicLossScale",
     "LossScaleState",
+    "autocast",
     "forward_with_precision",
     "resolve_amp_dtype",
 ]
 
+# Standard Flax NNX layers whose `.dtype` attribute controls compute precision
+# while keeping master parameters and norm statistics in FP32. Custom NNX
+# modules can opt in by setting class attribute `_amp_compute_dtype = True`.
 _AMP_LAYERS = (
     nnx.Conv,
     nnx.ConvTranspose,
     nnx.Linear,
     nnx.Einsum,
-    ScaledStdConv,
-    StdConv2d,
-    StdConv2dSame,
     nnx.BatchNorm,
     nnx.LayerNorm,
     nnx.RMSNorm,
@@ -152,25 +152,37 @@ def _compute_dtype(amp):
     return jnp.bfloat16 if amp is True else _parse_amp_dtype(amp)
 
 
-def forward_with_precision(model, images, amp):
-    """Run ``model(images)`` under ``amp`` compute precision while keeping FP32 master weights."""
+def _is_amp_layer(node) -> bool:
+    return isinstance(node, _AMP_LAYERS) or bool(getattr(node, "_amp_compute_dtype", False))
+
+
+@contextmanager
+def autocast(model: nnx.Module, amp):
+    """Temporarily set compute ``dtype`` on AMP-capable layers, yielding the active dtype.
+
+    Master parameters and normalization statistics remain in FP32, and original
+    static ``dtype`` attributes are restored on exit so cached NNX graphs stay valid.
+    """
     dtype = _compute_dtype(amp)
     if dtype is None:
-        return model(images)
-    # Override compute dtypes only. Master parameters and normalization statistics
-    # stay in FP32; restoring static attributes also keeps cached NNX graphs valid.
-    layers = [
-        (node, node.dtype)
-        for _, node in nnx.graph.iter_graph(model)
-        if isinstance(node, _AMP_LAYERS)
-    ]
+        yield None
+        return
+    layers = [(node, node.dtype) for _, node in nnx.graph.iter_graph(model) if _is_amp_layer(node)]
     try:
         for layer, _ in layers:
             layer.dtype = dtype
-        return model(images.astype(dtype)).astype(jnp.float32)
+        yield dtype
     finally:
         for layer, orig_dtype in layers:
             layer.dtype = orig_dtype
+
+
+def forward_with_precision(model, images, amp):
+    """Run ``model(images)`` under ``amp`` compute precision while keeping FP32 master weights."""
+    with autocast(model, amp) as dtype:
+        if dtype is None:
+            return model(images)
+        return model(images.astype(dtype)).astype(jnp.float32)
 
 
 _forward_with_precision = forward_with_precision

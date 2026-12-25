@@ -32,10 +32,12 @@ def _cross_entropy_losses(
         raise ValueError("2-D labels must contain floating-point targets")
     if not 0.0 <= smoothing <= 1.0:
         raise ValueError("smoothing must be between 0 and 1")
-    one_hot = labels if labels.ndim == logits.ndim else nnx.one_hot(labels, logits.shape[-1])
-    one_hot = one_hot.astype(logits.dtype)
-    if labels.ndim != logits.ndim:
-        one_hot = one_hot * (1 - smoothing) + smoothing / logits.shape[-1]
+    if labels.ndim == logits.ndim:
+        one_hot = labels.astype(logits.dtype)
+    else:
+        one_hot = jax.nn.one_hot(labels, logits.shape[-1], dtype=logits.dtype)
+        if smoothing:
+            one_hot = one_hot * (1.0 - smoothing) + smoothing / logits.shape[-1]
     return optax.softmax_cross_entropy(logits, one_hot)
 
 

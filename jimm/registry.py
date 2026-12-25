@@ -11,7 +11,7 @@ from typing import Any
 
 from flax import nnx
 
-from .layers import use_fast_grouped_conv_grads
+from .conv import use_fast_grouped_conv_grads
 
 __all__ = [
     "create_model",
@@ -160,13 +160,12 @@ def create_model(
     Returns:
         Flax NNX Module instance (or FeatureExtractor wrapper).
     """
-    if not is_model(name):
-        raise ValueError(f"Unknown model {name!r}. Available: {list_models()}")
+    entrypoint = model_entrypoint(name)
 
     if features_only:
         kwargs.setdefault("num_classes", 0)
 
-    model = _model_entrypoints[name](rngs=rngs if rngs is not None else nnx.Rngs(0), **kwargs)
+    model = entrypoint(rngs=rngs if rngs is not None else nnx.Rngs(0), **kwargs)
     # Avoid XLA's slow kernel gradients for some grouped convolutions.
     use_fast_grouped_conv_grads(model)
 
@@ -184,7 +183,7 @@ def create_model(
             weights.load_pretrained(model, pretrained)
         elif isinstance(pretrained, dict):
             weights.load_state_dict(model, pretrained)
-        elif isinstance(pretrained, bool) and pretrained:
+        elif pretrained is True:
             registered = _model_default_cfgs.get(name) or {}
             instance = getattr(model, "default_cfg", None) or {}
             checkpoint = registered.get("url") or instance.get("url")

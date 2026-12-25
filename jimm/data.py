@@ -361,8 +361,44 @@ class ImageFolder(grain.sources.RandomAccessDataSource):
         return {"image": content, "label": label}
 
 
+def _validate_prob(name, value):
+    if value is None:
+        return None
+    try:
+        prob = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be between 0 and 1") from exc
+    if not np.isfinite(prob) or not 0 <= prob <= 1:
+        raise ValueError(f"{name} must be between 0 and 1")
+    return prob
+
+
+def _parse_color_jitter(values, hue):
+    if values is None:
+        return None
+    if isinstance(values, (tuple, list)):
+        if len(values) not in (3, 4):
+            raise ValueError("color_jitter must have 3 or 4 values")
+        brightness, contrast, saturation = values[:3]
+        return brightness, contrast, saturation, values[3] if len(values) == 4 else hue
+    return values, values, values, hue
+
+
+def _build_aa_params(img_size, mean, interpolation, auto_augment):
+    # Geometric ops fill with the mean color and translate up to 45% (30% for AugMix).
+    params = {
+        "translate_const": int(img_size * 0.45),
+        "img_mean": tuple(min(255, round(255 * float(value))) for value in mean),
+    }
+    if interpolation and interpolation != "random":
+        params["interpolation"] = interpolation
+    if str(auto_augment).startswith("augmix"):
+        params["translate_pct"] = 0.3
+    return params
+
+
 class _DecodeTransform(grain.transforms.RandomMap):
-    """Decode one sample, apply timm-style augmentation, normalize to NHWC."""
+    """Decode one sample, apply image augmentation, and optionally normalize to NHWC."""
 
     def __init__(
         self,
@@ -396,32 +432,14 @@ class _DecodeTransform(grain.transforms.RandomMap):
         self.ratio = ratio
         self.interpolation = interpolation
         self.train_crop_mode = train_crop_mode
-        self.hflip = hflip
-        self.vflip = vflip
+        self.hflip = _validate_prob("hflip", hflip)
+        self.vflip = _validate_prob("vflip", vflip)
         self.color_jitter_values = color_jitter
-        self.color_jitter_prob = color_jitter_prob
+        self.color_jitter_prob = _validate_prob("color_jitter_prob", color_jitter_prob)
         self.hue = hue
-        self.grayscale_prob = grayscale_prob
-        self.gaussian_blur_prob = gaussian_blur_prob
-        self.re_prob = re_prob
-        for name in (
-            "hflip",
-            "vflip",
-            "color_jitter_prob",
-            "grayscale_prob",
-            "gaussian_blur_prob",
-            "re_prob",
-        ):
-            value = getattr(self, name)
-            if value is None:
-                continue
-            try:
-                value = float(value)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError(f"{name} must be between 0 and 1") from exc
-            if not np.isfinite(value) or not 0 <= value <= 1:
-                raise ValueError(f"{name} must be between 0 and 1")
-            setattr(self, name, value)
+        self.grayscale_prob = _validate_prob("grayscale_prob", grayscale_prob)
+        self.gaussian_blur_prob = _validate_prob("gaussian_blur_prob", gaussian_blur_prob)
+        self.re_prob = _validate_prob("re_prob", re_prob)
         if is_training and train_crop_mode not in ("rrc", "rkrc", "rkrr"):
             raise ValueError(f"unknown train_crop_mode: {train_crop_mode}")
         self.mean = np.asarray(mean, dtype=np.float32)
@@ -432,19 +450,15 @@ class _DecodeTransform(grain.transforms.RandomMap):
             raise ValueError("mean and std values must be finite")
         if np.any(self.std <= 0):
             raise ValueError("std values must be positive")
-        # timm's train transform: geometric ops fill with the mean color and
-        # translate up to 45% of the image size (30% for AugMix).
-        aa_params = {
-            "translate_const": int(img_size * 0.45),
-            "img_mean": tuple(min(255, round(255 * float(value))) for value in self.mean),
-        }
-        if interpolation and interpolation != "random":
-            aa_params["interpolation"] = interpolation
-        if str(auto_augment).startswith("augmix"):
-            aa_params["translate_pct"] = 0.3
+        aa_params = _build_aa_params(img_size, self.mean, interpolation, auto_augment)
         self.auto_augment = build_auto_augment(auto_augment, aa_params)
         # Color jitter is disabled with AutoAugment except for 3-Augment policies.
         self.force_color_jitter = force_color_jitter or "3a" in str(auto_augment)
+        self._color_jitter = (
+            _parse_color_jitter(color_jitter, hue)
+            if self.auto_augment is None or self.force_color_jitter
+            else None
+        )
         self.re_mode = re_mode
         self.re_count = re_count
         try:
@@ -453,8 +467,12 @@ class _DecodeTransform(grain.transforms.RandomMap):
             raise ValueError("crop_pct must be a positive finite number") from exc
         if not np.isfinite(crop_pct) or crop_pct <= 0:
             raise ValueError("crop_pct must be a positive finite number")
-        # timm resizes the shorter evaluation edge to floor(img_size / crop_pct).
         self.resize = math.floor(img_size / crop_pct)
+        if isinstance(interpolation, (tuple, list)):
+            self._eval_interp = None
+        else:
+            eval_mode = "bilinear" if interpolation in (None, "random") else interpolation
+            self._eval_interp = resolve_interpolation(eval_mode)
         # Fused normalization: (x / 255 - mean) / std == x * inv_std * (1/255) + shift,
         # computed with in-place multiply/add instead of full-image temporaries.
         self._inv_std = (1.0 / self.std).astype(np.float32)
@@ -472,79 +490,73 @@ class _DecodeTransform(grain.transforms.RandomMap):
             return image[..., :3]
         return image
 
+    def _augment_train(self, image, rng):
+        if self.train_crop_mode == "rrc":
+            image = random_resized_crop(
+                image, self.img_size, self.scale, self.ratio, self.interpolation, rng=rng
+            )
+        elif self.train_crop_mode in ("rkrc", "rkrr"):
+            image = resize_keep_ratio(
+                image, self.img_size, self.scale, self.ratio, self.interpolation, rng=rng
+            )
+            image = (
+                center_crop_or_pad(image, self.img_size)
+                if self.train_crop_mode == "rkrc"
+                else random_crop_or_pad(image, self.img_size, rng=rng)
+            )
+        else:
+            raise ValueError(f"unknown train_crop_mode: {self.train_crop_mode}")
+        image = random_flip_left_right(image, self.hflip, rng=rng)
+        image = random_flip_up_down(image, self.vflip, rng=rng)
+        if self.auto_augment is not None:
+            image = self.auto_augment(image, rng=rng)
+        if self._color_jitter is not None:
+            brightness, contrast, saturation, hue = self._color_jitter
+            image = color_jitter(
+                image,
+                brightness,
+                contrast,
+                saturation,
+                hue,
+                prob=self.color_jitter_prob,
+                rng=rng,
+            )
+        image = random_grayscale(image, self.grayscale_prob, rng=rng)
+        return gaussian_blur(image, self.gaussian_blur_prob, rng=rng)
+
+    def _augment_eval(self, image, rng):
+        interp = (
+            self._eval_interp
+            if self._eval_interp is not None
+            else resolve_interpolation(self.interpolation, rng=rng)
+        )
+        return center_crop_or_pad(_resize_shorter(image, self.resize, interp), self.img_size)
+
+    def _finalize(self, image, rng):
+        if not self.normalize:
+            # Device-side preprocessing normalizes and erases the uint8 batch.
+            return np.ascontiguousarray(image)
+        array = image.astype(np.float32)
+        np.multiply(array, self._scale, out=array)
+        np.add(array, self._shift, out=array)
+        if self.is_training:
+            # Erasing runs on normalized tensors, so constant fill is the dataset mean.
+            array = random_erasing(
+                array, self.re_prob, mode=self.re_mode, count=self.re_count, rng=rng
+            )
+        return array
+
     def map(self, element):  # type: ignore[override]
         """Apply the transform with a local RNG for direct callers and tests."""
         return self.random_map(element, np.random.default_rng())
 
     def random_map(self, element, rng):  # type: ignore[override]  # pyright: ignore[reportIncompatibleMethodOverride]
         image = self._coerce_image(element["image"])
-
-        if self.is_training:
-            if self.train_crop_mode == "rrc":
-                image = random_resized_crop(
-                    image, self.img_size, self.scale, self.ratio, self.interpolation, rng=rng
-                )
-            elif self.train_crop_mode in ("rkrc", "rkrr"):
-                image = resize_keep_ratio(
-                    image, self.img_size, self.scale, self.ratio, self.interpolation, rng=rng
-                )
-                if self.train_crop_mode == "rkrc":
-                    image = center_crop_or_pad(image, self.img_size)
-                else:
-                    image = random_crop_or_pad(image, self.img_size, rng=rng)
-            else:
-                raise ValueError(f"unknown train_crop_mode: {self.train_crop_mode}")
-            image = random_flip_left_right(image, self.hflip, rng=rng)
-            image = random_flip_up_down(image, self.vflip, rng=rng)
-            if self.auto_augment is not None:
-                image = self.auto_augment(image, rng=rng)
-            if self.color_jitter_values is not None and (
-                self.auto_augment is None or self.force_color_jitter
-            ):
-                values = self.color_jitter_values
-                if isinstance(values, (tuple, list)):
-                    if len(values) not in (3, 4):
-                        raise ValueError("color_jitter must have 3 or 4 values")
-                    brightness, contrast, saturation = values[:3]
-                    hue = values[3] if len(values) == 4 else self.hue
-                else:
-                    brightness = contrast = saturation = values
-                    hue = self.hue
-                image = color_jitter(
-                    image,
-                    brightness,
-                    contrast,
-                    saturation,
-                    hue,
-                    prob=self.color_jitter_prob,
-                    rng=rng,
-                )
-            image = random_grayscale(image, self.grayscale_prob, rng=rng)
-            image = gaussian_blur(image, self.gaussian_blur_prob, rng=rng)
-        else:
-            interpolation = self.interpolation
-            if interpolation is None or interpolation == "random":
-                interpolation = "bilinear"
-            image = _resize_shorter(
-                image, self.resize, resolve_interpolation(interpolation, rng=rng)
-            )
-            image = center_crop_or_pad(image, self.img_size)
-
-        if not self.normalize:
-            # Device-side preprocessing normalizes and erases the uint8 batch.
-            array = np.ascontiguousarray(image)
-        else:
-            array = image.astype(np.float32)
-            np.multiply(array, self._scale, out=array)
-            np.add(array, self._shift, out=array)
-        if self.is_training and self.normalize:
-            # timm erases normalized tensors, so constant fill is the dataset mean.
-            array = random_erasing(
-                array, self.re_prob, mode=self.re_mode, count=self.re_count, rng=rng
-            )
-
+        image = (
+            self._augment_train(image, rng) if self.is_training else self._augment_eval(image, rng)
+        )
         result = {
-            "image": array,
+            "image": self._finalize(image, rng),
             "label": np.int32(element["label"]),
         }
         if "valid" in element:
@@ -617,7 +629,7 @@ class _SamplerWithLength:
 
 
 class Loader:
-    """Grain loader with a timm-style ``len`` and explicit worker cleanup."""
+    """Grain loader with a length property and explicit worker cleanup."""
 
     def __init__(
         self,
@@ -698,6 +710,67 @@ class Loader:
         return quotient if self._drop or remainder == 0 else quotient + 1
 
 
+def _validate_loader_args(
+    batch_size,
+    img_size,
+    num_workers,
+    worker_buffer_size,
+    drop_remainder,
+    pad_remainder,
+    no_aug,
+    normalize,
+):
+    for name, value in (("batch_size", batch_size), ("img_size", img_size)):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    for name, value in (("num_workers", num_workers), ("worker_buffer_size", worker_buffer_size)):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 0:
+            raise ValueError(f"{name} must be a non-negative integer")
+    if worker_buffer_size == 0:
+        raise ValueError("worker_buffer_size must be positive")
+    if drop_remainder is not None and not isinstance(drop_remainder, bool):
+        raise ValueError("drop_remainder must be a boolean or None")
+    for name, value in (
+        ("pad_remainder", pad_remainder),
+        ("no_aug", no_aug),
+        ("normalize", normalize),
+    ):
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} must be a boolean")
+
+
+def _build_eval_batched_source(
+    source,
+    transform,
+    shard_options,
+    records,
+    local_records,
+    record_remainder,
+    batch_size,
+    batch_drop,
+    shuffle,
+    seed,
+):
+    """Pre-batch a sharded random-access source so multi-worker eval workers decode full batches."""
+    dataset = grain.MapDataset.source(source)
+    start = (records // shard_options.shard_count) * shard_options.shard_index
+    if not shard_options.drop_remainder:
+        start += min(shard_options.shard_index, record_remainder)
+    dataset = dataset.slice(slice(start, start + local_records))
+    if shuffle:
+        dataset = dataset.shuffle(seed=seed)
+    batched = dataset.random_map(transform, seed=seed).batch(batch_size, drop_remainder=batch_drop)
+    no_sharding = grain.sharding.NoSharding()  # Host sharding was applied before batching.
+    sampler = grain.samplers.IndexSampler(
+        num_records=len(batched),
+        shard_options=no_sharding,
+        num_epochs=1,
+        shuffle=False,
+        seed=seed,
+    )
+    return batched, sampler, no_sharding
+
+
 def create_loader(
     root,
     batch_size,
@@ -734,7 +807,7 @@ def create_loader(
     no_aug=False,
     normalize=True,
 ):
-    """Create a Grain loader with timm-compatible augmentation options.
+    """Create a Grain loader with augmentation and JAX multi-host sharding options.
 
     Args:
       drop_remainder: Drop the final partial batch (and per-shard record
@@ -746,25 +819,19 @@ def create_loader(
         shuffling, and infinite epoch stream.
       normalize: Yield float32 images normalized with ``mean``/``std``. When
         False, yield uint8 RGB images and leave normalization and random
-        erasing to the device, like timm's prefetcher (see ``jimm.train``).
+        erasing to the device (see ``jimm.preprocess``).
     """
     _ensure_absl_flags_parsed()
-    for name, value in (("batch_size", batch_size), ("img_size", img_size)):
-        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value <= 0:
-            raise ValueError(f"{name} must be a positive integer")
-    for name, value in (("num_workers", num_workers), ("worker_buffer_size", worker_buffer_size)):
-        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 0:
-            raise ValueError(f"{name} must be a non-negative integer")
-    if worker_buffer_size == 0:
-        raise ValueError("worker_buffer_size must be positive")
-    if drop_remainder is not None and not isinstance(drop_remainder, bool):
-        raise ValueError("drop_remainder must be a boolean or None")
-    if not isinstance(pad_remainder, bool):
-        raise ValueError("pad_remainder must be a boolean")
-    if not isinstance(no_aug, bool):
-        raise ValueError("no_aug must be a boolean")
-    if not isinstance(normalize, bool):
-        raise ValueError("normalize must be a boolean")
+    _validate_loader_args(
+        batch_size,
+        img_size,
+        num_workers,
+        worker_buffer_size,
+        drop_remainder,
+        pad_remainder,
+        no_aug,
+        normalize,
+    )
     drop = is_training if drop_remainder is None else drop_remainder
     shuffle = is_training if shuffle is None else shuffle
     if shard_options is None:
@@ -829,25 +896,17 @@ def create_loader(
         and local_records > 0
         and (not batch_drop or local_records >= batch_size)
     ):
-        # Batch the random-access source so workers receive complete batches,
-        # rather than batching each worker's strided subset of samples.
-        dataset = grain.MapDataset.source(source)
-        start = (records // shard_count) * shard_options.shard_index
-        if not shard_options.drop_remainder:
-            start += min(shard_options.shard_index, record_remainder)
-        dataset = dataset.slice(slice(start, start + local_records))
-        if shuffle:
-            dataset = dataset.shuffle(seed=seed)
-        source = dataset.random_map(transform, seed=seed).batch(
-            batch_size, drop_remainder=batch_drop
-        )
-        loader_shards = grain.sharding.NoSharding()  # Host sharding was applied before batching.
-        loader_sampler = grain.samplers.IndexSampler(
-            num_records=len(source),
-            shard_options=loader_shards,
-            num_epochs=1,
-            shuffle=False,
-            seed=seed,
+        source, loader_sampler, loader_shards = _build_eval_batched_source(
+            source,
+            transform,
+            shard_options,
+            records,
+            local_records,
+            record_remainder,
+            batch_size,
+            batch_drop,
+            shuffle,
+            seed,
         )
         operations = []
     loader = grain.DataLoader(

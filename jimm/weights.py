@@ -33,7 +33,7 @@ _KEY_REPLACEMENTS = (
     ("transformer.layers.", "blocks."),
     ("layers.", "blocks."),
 )
-_KERNEL_HINTS = ("conv", "fc", "head", "qkv", "proj", "stem", "mlp")
+_KERNEL_HINTS = ("conv", "fc", "head", "qkv", "proj", "stem", "mlp", "classifier")
 _SCALE_HINTS = ("bn", "norm")
 
 

@@ -71,6 +71,7 @@ def test_convert_key():
     assert _convert_key("bn1.running_mean") == ["bn1", "mean"]
     assert _convert_key("bn1.running_var") == ["bn1", "var"]
     assert _convert_key("fc.weight") == ["fc", "kernel"]
+    assert _convert_key("classifier.weight") == ["classifier", "kernel"]
 
 
 def test_convert_tensor():
@@ -81,6 +82,7 @@ def test_convert_tensor():
     fc_w = np.ones((1000, 512), dtype=np.float32)
     fc_k = _convert_tensor("fc.weight", fc_w)
     assert fc_k.shape == (512, 1000)
+    assert _convert_tensor("classifier.weight", fc_w).shape == (512, 1000)
     assert _convert_tensor("attn.qkv.weight", np.ones((6, 2))).shape == (2, 6)
 
 

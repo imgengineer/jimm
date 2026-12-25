@@ -74,6 +74,78 @@ def _full_map_depthwise_bwd(padding, precision, preferred_element_type, residual
 _full_map_depthwise.defvjp(_full_map_depthwise_fwd, _full_map_depthwise_bwd)
 
 
+def _grouped_conv(x, kernel, strides, padding, groups, precision, preferred_element_type):
+    return jax.lax.conv_general_dilated(
+        x,
+        kernel,
+        strides,
+        padding,
+        dimension_numbers=_NHWC,
+        feature_group_count=groups,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+    )
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5, 6))
+def _grouped_conv_cpu(x, kernel, strides, padding, groups, precision, preferred_element_type):
+    return _grouped_conv(x, kernel, strides, padding, groups, precision, preferred_element_type)
+
+
+def _grouped_conv_cpu_fwd(x, kernel, strides, padding, groups, precision, preferred_element_type):
+    y = _grouped_conv(x, kernel, strides, padding, groups, precision, preferred_element_type)
+    return y, (x, kernel)
+
+
+def _grouped_conv_cpu_bwd(
+    strides, padding, groups, precision, preferred_element_type, residuals, grad
+):
+    x, kernel = residuals
+    _, input_vjp = jax.vjp(
+        lambda x: _grouped_conv(
+            x, kernel, strides, padding, groups, precision, preferred_element_type
+        ),
+        x,
+    )
+    (dx,) = input_vjp(grad)
+    b, ho, wo, cout = grad.shape
+    kh, kw, cin_g, _ = kernel.shape
+    cout_g = cout // groups
+    sh, sw = strides
+    xp = jnp.pad(x, ((0, 0), *padding, (0, 0)))
+    in_dtype = jnp.result_type(xp, grad)
+    acc = (
+        jnp.promote_types(in_dtype, jnp.float32)
+        if preferred_element_type is None
+        else preferred_element_type
+    )
+    # Transpose once to group-leading layout so each kernel row contracts (B, ho, wo)
+    # in one batched GEMM per group, bypassing XLA:CPU's slow batch_group_count conv backward.
+    xg = xp.astype(in_dtype).reshape(b, xp.shape[1], xp.shape[2], groups, cin_g)
+    xg = xg.transpose(3, 0, 1, 2, 4)  # (G, B, hp, wp, cin_g)
+    gg = grad.astype(in_dtype).reshape(b, ho, wo, groups, cout_g)
+    gg = gg.transpose(3, 0, 1, 2, 4).reshape(groups, b * ho * wo, cout_g)
+    rows = []
+    for dh in range(kh):
+        x_row = xg[:, :, dh : dh + ho * sh : sh, :, :]
+        cols = jnp.stack(
+            [x_row[:, :, :, dw : dw + wo * sw : sw, :] for dw in range(kw)], axis=-2
+        ).reshape(groups, b * ho * wo, kw * cin_g)
+        row_dk = jax.lax.dot_general(
+            cols,
+            gg,
+            (((1,), (1,)), ((0,), (0,))),
+            precision=precision,
+            preferred_element_type=acc,
+        )
+        rows.append(row_dk.reshape(groups, kw, cin_g, cout_g))
+    dk = jnp.stack(rows, axis=0).transpose(0, 2, 3, 1, 4).reshape(kh, kw, cin_g, cout)
+    return dx, dk.astype(kernel.dtype)
+
+
+_grouped_conv_cpu.defvjp(_grouped_conv_cpu_fwd, _grouped_conv_cpu_bwd)
+
+
 def _phase_dilated_conv(x, kernel, stride, dilation, padding, groups, precision, element_type):
     """Dilated convolution as an undilated one over the input's dilation phases."""
     d = dilation
@@ -116,15 +188,18 @@ def conv_general_dilated(
 ):
     """Drop-in ``jax.lax.conv_general_dilated`` avoiding slow grouped-conv kernel gradients.
 
-    XLA lowers some grouped kernel gradients to a cuDNN grouped convolution with the
-    batch folded into the channels, which launches one kernel per group: 10-70x
-    slower than the forward pass at batch 64. Three NHWC cases are rerouted:
+    XLA lowers some grouped kernel gradients to a grouped convolution with the
+    batch folded into the channels, which can be 10-200x slower than the forward
+    pass. Four NHWC cases are rerouted:
 
     - depthwise kernels as large as their input map (a 7x7 kernel on the 7x7 last
-      stage of ConvNeXt at 224 px) compute kernel gradients from shifted input slices;
+      stage of ConvNeXt at 224 px) compute kernel gradients via row-batched ``dot_general``;
     - dilated grouped convolutions with stride 1 or equal to the dilation (SK-ResNeXt)
       run as undilated convolutions over the input's dilation phases;
-    - two-group convolutions (CPUBone) run as two half-width convolutions.
+    - two-group convolutions (CPUBone) run as two half-width convolutions;
+    - non-depthwise multi-group convolutions (``groups > 2``, such as RegNet/ResNeXt)
+      on CPU compute kernel gradients via row-batched per-group GEMMs, leaving GPU/TPU
+      native grouped-conv kernels untouched.
 
     All other calls go straight to ``lax``.
     """
@@ -168,6 +243,22 @@ def conv_general_dilated(
                 rhs,
                 strides[0],
                 d,
+                padding,
+                feature_group_count,
+                precision,
+                preferred_element_type,
+            )
+        if (
+            not depthwise
+            and feature_group_count > 2
+            and dilation == (1, 1)
+            and all(lo >= 0 and hi >= 0 for lo, hi in padding)
+            and jax.default_backend() == "cpu"
+        ):
+            return _grouped_conv_cpu(
+                lhs,
+                rhs,
+                strides,
                 padding,
                 feature_group_count,
                 precision,

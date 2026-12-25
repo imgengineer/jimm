@@ -13,6 +13,25 @@
 
 ## What's New
 
+### December 25, 2026
+
+- Refactor core modules and pipelines around JAX and Flax NNX idioms while keeping public APIs, parameter layouts, and checkpoints compatible:
+  - Extract low-level NHWC grouped-convolution custom VJP and dispatch into `jimm/conv.py` (re-exported from `jimm.layers`).
+  - Decouple `jimm/amp.py` from `jimm.models` using `_amp_compute_dtype` layer markers and expose the `jimm.amp.autocast(model, dtype)` context manager.
+  - Rewrite `fsdp_shard_model` functionally via `nnx.state`, `jax.tree.map`, and `nnx.update`; carry native `nnx.State` directly through `jax.lax.scan` in micro-batch gradient accumulation; and modernize `drop_path` (`jax.random.bernoulli` + `jnp.where`) and cross-entropy (`jax.nn.one_hot`).
+  - Split `jimm/augment.py` into `jimm/_image_ops.py` (with uint8 LUT photometric fast paths), `jimm/auto_augment.py`, and a compatibility facade; cache Grain decode transform configs once at initialization; and streamline `jimm/train.py`, `jimm/train_cli.py`, and `inference.py`.
+- Add a CPU-only row-batched per-group GEMM custom VJP (`_grouped_conv_cpu`) in `jimm/conv.py` for non-depthwise multi-group convolutions (`groups > 2`, such as RegNet and ResNeXt), avoiding XLA:CPU's slow `batch_group_count` kernel-gradient lowering (speeding up `regnety_008` CPU training steps by 8.1× while leaving GPU/TPU paths untouched), and add `"classifier"` to `jimm/weights.py` `_KERNEL_HINTS` so `efficientnet`/`mobilenetv3` `classifier.weight` keys load strictly.
+- Update the locked environment to JAX 0.12.1 (`<0.12.2` while Flax 0.12.12 still imports `jax._src.tree_util._registry`), Flax 0.12.12, Grain 0.2.19, Optax 0.2.9, Orbax Checkpoint 0.12.13, NumPy 2.5.5, OpenCV 5.1.0.95, Tokamax 0.0.19, Triton 3.9.0, PyYAML 6.0.5, pytest 9.2.0, pytest-xdist 3.9.0, and Ruff 0.17.8.
+
+### December 24, 2026
+
+- Optimize FP16 and pre-Ampere GPU (such as Tesla T4) training and evaluation: add `--amp-dtype auto|bfloat16|float16` with automatic `float16` selection and on-device `DynamicLossScale` (zero host sync, full state rollback on overflow), compute-capability-aware attention dispatch (`xla_chunked` for long pre-Ampere sequences `T * S > 512²` and safe XLA fallback), `jax.lax.scan` micro-batch gradient accumulation (`--grad-accum-steps`), uint8 device-side normalization in `validate.py` and `inference.py`, O(1)-VRAM streaming device-to-host transfers in `inference.py`, and inter-stage cache cleanup in `benchmark.py`.
+- Extract mixed-precision helpers into `jimm/amp.py`, simplify training/preprocessing/CLI/weights/script helpers, share `resolve_model_list` across `benchmark.py` and `bulk_runner.py`, and expand the Ruff lint profile with `C4`, `FURB`, `PERF401`, `PLW0108`, and `PLW2901`.
+
+### November 24, 2026
+
+- Replace the 49-step tap loop in `_full_map_depthwise_bwd` with a row-batched `dot_general` kernel, batch all four Sequencer2D `LSTM2d` scan directions on square feature maps, extend AMP compute-dtype dispatch to weight-standardized convolutions and normalization layers while fixing remaining AMP FP32 leaks across 10+ model families, and avoid device-host-device round trips in `_mean_metrics`.
+
 ### November 16, 2026
 
 - Simplify shared code using current JAX ecosystem APIs: use typed `jax.random.key`, `optax.tree.norm`, and Grain's public `sources`/`samplers`/`sharding`/`transforms` namespaces. Training and standalone scripts now share one `ParseKwargs` action, and the benchmark reuses `create_eval_model` for construction and checkpoint loading. Remove the redundant optimizer fallback after validation, use `yield from` for loader iteration, and simplify checkpoint dictionary handling while retaining validation, optimizer state structure, checkpoint layout and data-stream order.
@@ -140,21 +159,21 @@ Restore trained jimm models with the Orbax checkpoint helpers. `pretrained="/pat
 - **Feature extraction:** unpooled feature maps or tokens, pooled embeddings with `num_classes=0`, and `features_only=True` for supported intermediate stages.
 - **NNX transformations:** models work with `nnx.jit` and `nnx.grad`; pass the model as an explicit argument to transformed functions. Use `model.train()` and `model.eval()` to control dropout and batch normalization.
 - **Attention:** Tokamax fused kernels for GPU half-precision (`bfloat16`/`float16`) self/cross-attention on Ampere+ GPUs (sm_80+), including relative-position bias, with heuristic kernel configurations or optional per-shape autotuning. On pre-Ampere GPUs (such as Tesla T4, sm_75), short sequences use Flax XLA attention directly while long sequences (`T * S > 512²`) use Tokamax `xla_chunked` for O(N) memory. Value heads may differ in width from query/key heads. CPU and float32 use Flax attention; active attention dropout retains its existing implementation.
-- **Grouped convolutions:** `create_model` routes grouped `nnx.Conv` layers through `jimm.layers.conv_general_dilated`, a drop-in for `jax.lax.conv_general_dilated` covering full-map depthwise kernels, dilated grouped convolutions, and two-group convolutions. The full-map depthwise kernel gradient uses one compiled shifted-slice loop; see [CPU measurements](#cpu-measurements) for its performance and memory tradeoff. Apply these helpers to other models with `jimm.layers.use_fast_grouped_conv_grads(model)`.
-- **Data and augmentation:** Grain ImageFolder loading, OpenCV decoding, random crops, color jitter, AutoAugment, RandAugment, AugMix, TrivialAugment, random erasing, Mixup, and CutMix. Photometric and AutoAugment operations follow timm's PIL semantics with OpenCV lookup tables, blends, and affine warps (OpenCV rounding can differ from Pillow by a few intensity levels); the training, validation, and inference CLIs normalize uint8 batches on device.
-- **Training:** AdamW with cosine scheduling and warmup, label smoothing, gradient clipping, scanned micro-batch gradient accumulation (`--grad-accum-steps`), mixed-precision compute (`--amp-dtype auto|bfloat16|float16`, automatically selecting `float16` with on-device dynamic loss scaling on pre-Ampere GPUs like T4), and JAX SPMD data parallelism or FSDP.
+- **Grouped convolutions:** `create_model` routes grouped `nnx.Conv` layers through `jimm.conv.conv_general_dilated` (re-exported by `jimm.layers`), a drop-in for `jax.lax.conv_general_dilated` covering full-map depthwise kernels, dilated grouped convolutions, two-group convolutions, and CPU multi-group convolutions (`groups > 2`, using row-batched per-group GEMMs while leaving GPU/TPU native kernels untouched). The full-map depthwise kernel gradient uses a row-batched `dot_general` custom VJP to avoid slow XLA lowerings while keeping temporary memory bounded. Apply this wrapper to custom models with `jimm.conv.use_fast_grouped_conv_grads(model)`.
+- **Data and augmentation:** Grain ImageFolder loading, OpenCV decoding, random crops, color jitter, AutoAugment, RandAugment, AugMix, TrivialAugment (`jimm.auto_augment`), random erasing, Mixup, and CutMix. Photometric and AutoAugment operations follow timm's PIL semantics using uint8 OpenCV lookup tables, blends, and affine warps (OpenCV rounding can differ from Pillow by a few intensity levels); the training, validation, and inference CLIs normalize uint8 batches on device via `jimm.preprocess`.
+- **Training:** AdamW with cosine scheduling and warmup, label smoothing, gradient clipping, scanned micro-batch gradient accumulation (`--grad-accum-steps`), mixed-precision compute (`jimm.amp.autocast` and `--amp-dtype auto|bfloat16|float16`, automatically selecting `float16` with on-device `DynamicLossScale` on pre-Ampere GPUs like T4), and JAX SPMD data parallelism or functional FSDP sharding (`fsdp_shard_model`).
 - **Checkpointing:** asynchronous Orbax model/optimizer checkpoints, background deletion of rotated checkpoints, retention settings, and epoch resume with restored data position.
 - **Scripts:** timm-style `train.py`, `validate.py`, `inference.py`, `benchmark.py`, checkpoint averaging/cleanup, per-model bulk runs and a multi-host launcher (see [Scripts](#scripts)).
 
 Images have shape **`(batch, height, width, channels)`**. `default_cfg["input_size"]` keeps timm's metadata convention `(channels, height, width)`; use its size and normalization settings when preparing model inputs.
 
-Shared runtime code follows the official [JAX typed-key conventions](https://docs.jax.dev/en/latest/jax.random.html), [NNX optimizer API](https://flax.readthedocs.io/en/latest/api_reference/flax.nnx/training/optimizer.html), [NNX graph-caching guidance](https://flax.readthedocs.io/en/latest/guides/performance.html), [Optax tree utilities](https://optax.readthedocs.io/en/latest/api/utilities.html), and [Orbax checkpoint argument API](https://orbax.readthedocs.io/en/latest/api_reference/checkpoint.checkpoint_manager.html). Grain keeps its high-level `DataLoader` for the flat ImageFolder pipeline, as recommended in its [API choice guide](https://google-grain.readthedocs.io/en/latest/api_choice.html); using public namespaces does not change the sampler or augmentation RNGs.
+Shared runtime code follows the official [JAX typed-key conventions](https://docs.jax.dev/en/latest/jax.random.html), [NNX optimizer API](https://flax.readthedocs.io/en/latest/api_reference/flax.nnx/training/optimizer.html), [NNX graph-caching guidance](https://flax.readthedocs.io/en/latest/guides/performance.html), [Optax tree utilities](https://optax.readthedocs.io/en/latest/api/utilities.html), and [Orbax checkpoint argument API](https://orbax.readthedocs.io/en/latest/api_reference/checkpoint.checkpoint_manager.html), with functional NNX state handling (`nnx.state`/`nnx.update`, native `nnx.State` carried across `jax.lax.scan`) and acyclic module layering (`conv`, `amp`, and `auto_augment` cleanly separated from `models`). Grain keeps its high-level `DataLoader` for the flat ImageFolder pipeline, as recommended in its [API choice guide](https://google-grain.readthedocs.io/en/latest/api_choice.html); using public namespaces does not change the sampler or augmentation RNGs.
 
 ## Getting Started
 
 ### Installation
 
-The project requires **Python 3.12 or newer**. On Linux its dependency set includes `jax[cuda13]` for NVIDIA GPU execution; on macOS it installs CPU JAX. With [uv](https://docs.astral.sh/uv/) installed:
+The project requires **Python 3.12 or newer**. On Linux its dependency set includes `jax[cuda13]` for NVIDIA GPU execution; on macOS it installs CPU JAX (`pyproject.toml` caps `jax<0.12.2` while Flax 0.12.12 still imports `jax._src.tree_util._registry`). With [uv](https://docs.astral.sh/uv/) installed:
 
 ```bash
 git clone https://github.com/imgengineer/jimm.git
@@ -175,6 +194,7 @@ Tokamax is installed by default; Triton is installed on Linux with `jax[cuda13]`
 import jax.numpy as jnp
 from flax import nnx
 import jimm
+from jimm.amp import autocast
 
 model = jimm.create_model("resnet18", num_classes=10, rngs=nnx.Rngs(0))
 model.eval()
@@ -183,7 +203,8 @@ images = jnp.zeros((1, 224, 224, 3), dtype=jnp.float32)
 
 @nnx.jit
 def infer(model, images):
-    return model(images)
+    with autocast(model, jnp.bfloat16) as dtype:  # or jnp.float16 on pre-Ampere GPUs
+        return model(images.astype(dtype))
 
 
 @nnx.jit
@@ -325,7 +346,7 @@ uv run python bulk_runner.py --model-list 'resnet*' --results-file bench.csv \
     benchmark.py --amp -b 64
 ```
 
-`--checkpoint` accepts either an Orbax checkpoint directory (including a `CheckpointManager` step) or a local `.npz` file. `validate.py` and `inference.py` accept `--prefetch N` (default 2) to queue batches on device and overlap host-to-device copies with compute; `benchmark.py` dispatches its timing iterations asynchronously and synchronizes once. `train.py`, `validate.py`, `inference.py` and `benchmark.py` accept `--compilation-cache DIR` to reuse XLA compilation across runs and processes. `--pretrained` is accepted for timm CLI compatibility but raises an error because jimm registers no downloadable weights. `avg_checkpoints.py` ranks steps by `--metric-key` when the training run saved validation metrics, and falls back to the latest steps otherwise. ONNX export and timm/Hugging Face checkpoint conversion scripts are not provided because jimm checkpoints and models are native JAX/Flax.
+`--checkpoint` accepts either an Orbax checkpoint directory (including a `CheckpointManager` step) or a local `.npz` file. `validate.py`, `inference.py`, and `benchmark.py` accept `--amp-dtype auto|bfloat16|float16` (matching `train.py`). `validate.py` and `inference.py` send uint8 batches to the device for on-device normalization and accept `--prefetch N` (default 2) to overlap host-to-device copies with compute; `inference.py` streams top-k outputs back to host memory in O(1) device memory, and `benchmark.py` dispatches its timing iterations asynchronously and synchronizes once while clearing caches between stages. `train.py`, `validate.py`, `inference.py`, and `benchmark.py` accept `--compilation-cache DIR` to reuse XLA compilation across runs and processes. `--pretrained` is accepted for timm CLI compatibility but raises an error because jimm registers no downloadable weights. `avg_checkpoints.py` ranks steps by `--metric-key` when the training run saved validation metrics, and falls back to the latest steps otherwise. ONNX export and timm/Hugging Face checkpoint conversion scripts are not provided because jimm checkpoints and models are native JAX/Flax.
 
 ### Training and validation
 
@@ -447,19 +468,21 @@ uv run ruff format --check .
 
 `ruff format` owns layout and `ruff check` owns everything else: the lint profile in `pyproject.toml` adds the W/UP/B/C4/SIM/PIE/RET/RSE/ISC/FLY/FURB/PERF401/PLW0108/PLW2901/RUF rules to ruff's default E/F/I set, and `ruff check --fix` applies the safe fixes for all of them. The configured exceptions are deliberate and documented there: B905 is off because `zip(..., strict=True)` would change the runtime behaviour of the ported model code, C408 stays ignored for compact `dict(...)` config mappings, and `jimm/__init__.py` keeps its area-grouped `__all__` behind a `# noqa: RUF022` instead of an alphabetical flat list. The model modules also keep timm's per-family duplication instead of sharing layer helpers.
 
-The November 16 CPU/runtime changes passed **205 focused tests**, including mixed precision, multiworker data loading, checkpoint validation, bitwise training resume, and two-process CPU DDP/FSDP checkpoint restoration:
+The December 25 refactor and dependency updates passed **310 focused tests** (`308 passed, 4 GPU-only skipped` across 15 core regression suites plus `2 passed` in standalone distributed tests), covering mixed precision and FP16 loss scaling, `lax.scan` gradient accumulation, multiworker Grain loading and LUT photometric ops, checkpoint validation, bitwise training resume, feature extraction, and two-process CPU DDP/FSDP checkpoint restoration:
 
 ```bash
 JAX_PLATFORMS=cpu uv run pytest -q -n 4 \
     tests/test_data.py tests/test_train_cli.py tests/test_optim.py \
-    tests/test_checkpoint.py tests/test_train.py tests/test_scripts.py \
-    tests/test_scripts_common.py tests/test_inference.py tests/test_layers.py \
-    tests/test_distributed.py
+    tests/test_loss.py tests/test_checkpoint.py tests/test_train.py \
+    tests/test_scripts.py tests/test_scripts_common.py tests/test_inference.py \
+    tests/test_layers.py tests/test_attention.py tests/test_ported_models.py \
+    tests/test_registry.py tests/test_weights.py tests/test_features.py
+JAX_PLATFORMS=cpu uv run pytest -q tests/test_distributed.py
 ```
 
-Ruff lint, formatting and whitespace checks also passed. This focused run does not replace the full architecture suite or GPU attention tests. On macOS, the parallel run emitted 22 Python `multiprocessing.resource_tracker` cleanup warnings; the affected data-loader case and checkpoint validation passed separately without warnings.
+Running `tests/test_distributed.py` separately avoids CPU oversubscription against its multi-process subprocess timeouts on smaller machines. Ruff lint and formatting checks (`ruff 0.17.8`) also passed across all 164 files. This focused run does not replace the full architecture suite (`tests/test_models.py`) or GPU attention tests.
 
-Each worker builds real models, so size `-n` by cores *and* memory; on a 14-core CPU eight workers need about 25 minutes, while a serial run takes hours. Eight workers already saturate such a machine: the suite spends roughly eight CPU-seconds per wall-clock second, raising `-n` to 12 shortens the heaviest subset (`-k architecture_family_forward_and_backward`, 6.5 minutes at `-n 8`) by only 3%, and `OMP_NUM_THREADS=1` changes nothing. A shared JAX compilation cache does not help either: JAX caches only programs that take more than a second to compile, and the per-test programs stay below that. `tests/test_models.py` instantiates every registered model (one parametrized case per model name, so the check spreads across workers) and runs a forward and backward pass for one model of each family; those per-family passes are the long poles, since each compiles separate training, gradient, evaluation and feature programs. `tests/test_scripts.py` smoke-tests the top-level scripts against a tiny synthetic ImageFolder. `tests/test_attention.py` covers the Tokamax attention path and requires a GPU:
+Each worker builds real models, so size `-n` by cores *and* memory; on a 14-core CPU eight workers need about 25 minutes, while a serial run takes hours. Eight workers already saturate such a machine: the suite spends roughly eight CPU-seconds per wall-clock second, raising `-n` to 12 shortens the heaviest subset (`-k architecture_family_forward_and_backward`, 6.5 minutes at `-n 8`) by only 3%, and `OMP_NUM_THREADS=1` changes nothing. A shared JAX compilation cache does not help either: JAX caches only programs that take more than a second to compile, and the per-test programs stay below that. `tests/test_models.py` instantiates every registered model (one parametrized case per model name, so the check spreads across workers) and runs a forward and backward pass for one model of each family; those per-family passes are the long poles, since each compiles separate training, gradient, evaluation and feature programs. `tests/test_scripts.py` smoke-tests the top-level scripts against a tiny synthetic ImageFolder. `tests/test_attention.py` covers attention dispatch and Tokamax paths (CPU fallback tests run anywhere; Tokamax GPU kernel checks require a GPU):
 
 ```bash
 uv run pytest tests/test_attention.py -q
@@ -618,7 +641,7 @@ Measured on a 14-core Apple M4 Pro with JAX 0.12.0.1 and Flax 0.12.12, using FP3
 | 7×7 depthwise forward/backward, batch 64, 768 channels | 31.78 ms | 38.11 ms |
 | Same large-batch case: compiled temporary allocation | 68.30 MB | 52.65 MB |
 
-One shifted-slice gradient implementation serves every batch and backend. It improves small-batch CPU time and reduces temporary allocations, with a measured 20% slowdown in the large-batch kernel case. ResNet and ViT prediction times remain essentially unchanged because compute dominates their dispatch overhead. The ConvNeXt loss and parameters after one optimizer update match the previous implementation within FP32 rounding tolerances. GPU performance of the new gradient has not been measured.
+One shifted-slice gradient implementation served every batch and backend in this November 16 benchmark. It improved small-batch CPU time and reduced temporary allocations, with a measured 20% slowdown in the large-batch kernel case. ResNet and ViT prediction times remained essentially unchanged because compute dominates their dispatch overhead. The ConvNeXt loss and parameters after one optimizer update matched the previous implementation within FP32 rounding tolerances. On November 24, `jimm/conv.py` (then `jimm/layers.py`) replaced the 49-step tap loop with a row-batched `dot_general` custom VJP to speed up both GPU and large-batch CPU backward passes while keeping temporary memory low.
 
 To measure complete compiled model steps on another CPU with the existing benchmark:
 
@@ -643,11 +666,11 @@ The cache is keyed by the compiled program, so it warms per model configuration 
 
 ### Attention
 
-GPU bfloat16 attention dispatches to Tokamax fused kernels, which reduce attention time and compiled temporary memory relative to Flax attention; results depend on shapes and hardware. To measure them on your hardware:
+GPU half-precision (`bfloat16`/`float16`) attention dispatches to Tokamax fused kernels on Ampere+ GPUs (sm_80+) and uses Flax XLA (short sequences) or Tokamax `xla_chunked` (long sequences, `T * S > 512²`) on pre-Ampere GPUs such as Tesla T4, reducing attention time and compiled temporary memory relative to standard Flax attention; results depend on shapes and hardware. To measure them on your hardware (`--dtype auto|float16|bfloat16|float32`):
 
 ```bash
 uv run python scripts/benchmark_attention.py \
-    --seq-len 2304 --iterations 10 --autotune --output attention-benchmark.json
+    --dtype auto --seq-len 2304 --iterations 10 --autotune --output attention-benchmark.json
 ```
 
 ## Repository Layout
@@ -660,17 +683,21 @@ jimm/
   conv.py           NHWC grouped-convolution custom VJP and dispatch
   attention.py      Shared attention and Tokamax dispatch
   features.py       Intermediate feature extraction
-  data.py           ImageFolder datasets and Grain loaders
-  augment.py        Image augmentation facade and Mixup/CutMix helpers
-  auto_augment.py   AutoAugment, RandAugment, AugMix, and TrivialAugment policies
-  train.py          Optimizer, train/eval steps, FSDP sharding, and training loop
-  train_cli.py      Training command-line parsing and configuration files
+  loss.py           Label-smoothing and soft-target cross-entropy losses
+  optim.py          AdamW optimizer and cosine/warmup learning-rate schedules
   amp.py            Mixed-precision autocast, dtype casting, and FP16 loss scaling
+  data.py           ImageFolder datasets and Grain loaders
+  _image_ops.py     Internal uint8 OpenCV/NumPy image primitives
+  auto_augment.py   AutoAugment, RandAugment, AugMix, and TrivialAugment policies
+  augment.py        Image augmentation facade and host-side Mixup/CutMix
   preprocess.py     Device-side normalization, random erasing, and Mixup/CutMix
   prefetch.py       Double-buffered host-to-device batch prefetching
+  train.py          Train/eval steps, FSDP sharding, and the training loop
+  train_cli.py      Training command-line parsing and YAML configuration files
   checkpoint.py     Orbax model and optimizer checkpointing
+  compilation.py    JAX persistent compilation cache configuration
   weights.py        Array state-dict conversion and NPZ loading
-  scripts_common.py Shared argument, data, model and metric helpers
+  scripts_common.py Shared argument, data, model, and metric helpers
 train.py            timm-style training entry point
 validate.py         Standalone validation script
 inference.py        Top-k inference script

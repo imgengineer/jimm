@@ -278,16 +278,69 @@ def test_full_map_depthwise_conv_matches_lax(size, padding, batch, dtype):
         )
 
 
-def test_conv_general_dilated_reroutes_only_full_map_depthwise():
-    def rerouted(x_shape, w_shape, groups):
+def test_conv_general_dilated_reroutes_expected_custom_vjps(monkeypatch):
+    def custom_vjp_targets(x_shape, w_shape, groups):
         loss = _depthwise_loss(conv_general_dilated, "SAME", groups)
         jaxpr = jax.make_jaxpr(loss)(jnp.zeros(x_shape), jnp.zeros(w_shape))
-        return any("custom_vjp" in eqn.primitive.name for eqn in jaxpr.eqns)
+        return [
+            eqn.params["call_jaxpr"].jaxpr.debug_info.func_src_info
+            for eqn in jaxpr.eqns
+            if "custom_vjp" in eqn.primitive.name
+        ]
 
-    assert rerouted((2, 7, 7, 8), (7, 7, 1, 8), 8)
-    assert not rerouted((2, 8, 8, 8), (7, 7, 1, 8), 8)  # map larger than the kernel
-    assert not rerouted((2, 7, 7, 8), (7, 7, 8, 8), 1)  # dense convolution
-    assert not rerouted((2, 7, 7, 8), (7, 7, 2, 8), 4)  # grouped, not depthwise
+    # Full-map depthwise uses _full_map_depthwise on every backend.
+    assert any(
+        "_full_map_depthwise" in s for s in custom_vjp_targets((2, 7, 7, 8), (7, 7, 1, 8), 8)
+    )
+    assert not custom_vjp_targets((2, 8, 8, 8), (7, 7, 1, 8), 8)  # map larger than the kernel
+    assert not custom_vjp_targets((2, 7, 7, 8), (7, 7, 8, 8), 1)  # dense convolution
+    # Multi-group (G > 2, non-depthwise) uses _grouped_conv_cpu only on CPU.
+    assert any("_grouped_conv_cpu" in s for s in custom_vjp_targets((2, 7, 7, 8), (7, 7, 2, 8), 4))
+    assert not any(
+        "_full_map_depthwise" in s for s in custom_vjp_targets((2, 7, 7, 8), (7, 7, 2, 8), 4)
+    )
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    assert not custom_vjp_targets((2, 7, 7, 8), (7, 7, 2, 8), 4)
+
+
+@pytest.mark.parametrize(
+    "in_shape,kernel_hw,out_chs,groups,stride,padding",
+    [
+        ((2, 9, 9, 12), (3, 3), 12, 4, (1, 1), "SAME"),
+        ((2, 9, 9, 12), (3, 3), 24, 4, (2, 2), ((1, 1), (1, 1))),
+        ((2, 8, 10, 16), (3, 5), 24, 8, (1, 2), ((1, 2), (2, 1))),
+        ((2, 7, 7, 12), (3, 3), 12, 4, (1, 1), "VALID"),
+        ((2, 6, 6, 16), (1, 1), 32, 4, (1, 1), "VALID"),
+    ],
+)
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+def test_multi_group_conv_cpu_matches_lax(
+    in_shape, kernel_hw, out_chs, groups, stride, padding, dtype
+):
+    x = jax.random.normal(jax.random.key(0), in_shape, dtype)
+    w = jax.random.normal(jax.random.key(1), (*kernel_hw, in_shape[-1] // groups, out_chs), dtype)
+
+    def loss(conv):
+        def f(a, k):
+            y = conv(
+                a,
+                k,
+                stride,
+                padding,
+                dimension_numbers=("NHWC", "HWIO", "NHWC"),
+                feature_group_count=groups,
+            )
+            return jnp.sum(jnp.sin(y))
+
+        return f
+
+    with jax.default_matmul_precision("float32"):
+        expected = jax.value_and_grad(loss(jax.lax.conv_general_dilated), argnums=(0, 1))(x, w)
+        actual = jax.value_and_grad(loss(conv_general_dilated), argnums=(0, 1))(x, w)
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        assert a.dtype == e.dtype == dtype
+        tol = 2e-2 if dtype == jnp.bfloat16 else 1e-5
+        np.testing.assert_allclose(a.astype(jnp.float32), e.astype(jnp.float32), rtol=tol, atol=tol)
 
 
 @pytest.mark.parametrize(
